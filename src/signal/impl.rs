@@ -29,8 +29,8 @@ use crate::receipt::Receipt;
 use crate::util::utc_now_timestamp_msec;
 
 use super::{
-    Attachment, GroupMasterKeyBytes, LocalPool, ProfileKeyBytes, ResolvedGroup, SignalManager,
-    attachment,
+    Attachment, GroupMasterKeyBytes, LocalPool, ProfileKeyBytes, Recipient, ResolvedGroup,
+    SignalManager, attachment,
 };
 
 pub(super) struct PresageManager {
@@ -67,20 +67,49 @@ impl SignalManager for PresageManager {
         self.manager.registration_data().service_ids.aci
     }
 
-    fn lookup_username(&self, username: String) -> oneshot::Receiver<anyhow::Result<Option<Uuid>>> {
+    fn lookup_recipient(
+        &self,
+        recipient: Recipient,
+    ) -> oneshot::Receiver<Result<Option<Uuid>, ()>> {
         let mut manager = self.manager.clone();
-        let (tx, rx) = oneshot::channel();
+        let (mut tx, rx) = oneshot::channel();
         self.local_pool.spawn(move || async move {
-            let result = async {
-                let aci = tokio::time::timeout(
-                    std::time::Duration::from_secs(20),
-                    manager.lookup_username(&username),
-                )
-                .await??;
-                Ok(aci.map(Uuid::from))
+            let lookup = async {
+                let aci = match recipient {
+                    Recipient::Username(username) => {
+                        manager.lookup_username(&username).await.map_err(|_| ())?
+                    }
+                    Recipient::Phone(number) => {
+                        let contacts = manager
+                            .discover_contacts_by_phone_number([&number])
+                            .await
+                            .map_err(|_| ())?;
+                        match contacts.as_slice() {
+                            [] => None,
+                            [(returned, service_id)]
+                                if returned.to_string() == number.to_string() =>
+                            {
+                                match service_id {
+                                    Some(ServiceId::Aci(aci)) => Some(*aci),
+                                    Some(ServiceId::Pni(_)) | None => None,
+                                }
+                            }
+                            _ => return Err(()),
+                        }
+                    }
+                };
+                match aci.map(Uuid::from) {
+                    Some(id) if id.is_nil() || id.is_max() => Err(()),
+                    id => Ok(id),
+                }
+            };
+            tokio::select! {
+                biased;
+                _ = tx.closed() => (),
+                result = tokio::time::timeout(std::time::Duration::from_secs(20), lookup) => {
+                    let _ = tx.send(result.unwrap_or(Err(())));
+                }
             }
-            .await;
-            let _ = tx.send(result);
         });
         rx
     }

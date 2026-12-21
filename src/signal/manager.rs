@@ -19,6 +19,11 @@ use crate::receipt::Receipt;
 
 use super::{GroupMasterKeyBytes, ProfileKeyBytes};
 
+pub enum Recipient {
+    Username(String),
+    Phone(phonenumber::PhoneNumber),
+}
+
 /// Abstract functionalities of Signal required by the app, that is, dependency inversion
 #[async_trait(?Send)]
 pub trait SignalManager {
@@ -26,13 +31,13 @@ pub trait SignalManager {
 
     fn user_id(&self) -> Uuid;
 
-    /// Resolve an exact Signal username without the leading @.
-    fn lookup_username(
+    /// Resolve one explicit lookup to an account identity, never a phone-number identity.
+    fn lookup_recipient(
         &self,
-        _username: String,
-    ) -> oneshot::Receiver<anyhow::Result<Option<Uuid>>> {
+        _recipient: Recipient,
+    ) -> oneshot::Receiver<Result<Option<Uuid>, ()>> {
         let (tx, rx) = oneshot::channel();
-        let _ = tx.send(Err(anyhow::anyhow!("username lookup unavailable")));
+        let _ = tx.send(Err(()));
         rx
     }
 

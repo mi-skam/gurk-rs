@@ -11,7 +11,7 @@ use tracing::{debug, error, warn};
 use uuid::Uuid;
 
 use crate::app::window::MessageWindow;
-use crate::channels::{SelectChannel, UsernameLookup};
+use crate::channels::{RecipientLookup, SelectChannel};
 use crate::config::Config;
 use crate::data::{Channel, ChannelId, Message, TypingSet};
 use crate::event::Event;
@@ -161,7 +161,7 @@ impl App {
     pub fn get_input(&mut self) -> &mut Input {
         if self.select_channel.is_shown {
             // Invalidate before any edit, including bracketed paste and edit-then-undo.
-            self.select_channel.lookup = UsernameLookup::Idle;
+            self.select_channel.lookup = RecipientLookup::Idle;
             &mut self.select_channel.input
         } else {
             &mut self.input
@@ -349,27 +349,24 @@ impl App {
             } => {
                 self.on_attachment_saved(message_id, attachment);
             }
-            Event::UsernameResolved { request_id, result } => {
-                let UsernameLookup::Pending {
+            Event::RecipientResolved { request_id, result } => {
+                let RecipientLookup::Pending {
                     request_id: pending,
-                    input,
+                    ..
                 } = &self.select_channel.lookup
                 else {
                     return Ok(());
                 };
-                if !self.select_channel.is_shown
-                    || *pending != request_id
-                    || *input != self.select_channel.input.data
-                {
+                if !self.select_channel.is_shown || *pending != request_id {
                     return Ok(());
                 }
                 match result {
                     Ok(Some(id)) => {
-                        self.select_channel.lookup = UsernameLookup::Idle;
-                        self.open_username_channel(id)?;
+                        self.select_channel.lookup = RecipientLookup::Idle;
+                        self.open_resolved_channel(id)?;
                     }
-                    Ok(None) => self.select_channel.lookup = UsernameLookup::NotFound,
-                    Err(_) => self.select_channel.lookup = UsernameLookup::Failed,
+                    Ok(None) => self.select_channel.lookup = RecipientLookup::NotFound,
+                    Err(_) => self.select_channel.lookup = RecipientLookup::Failed,
                 }
             }
             Event::ProfileNameResolved { user_id, name } => {
@@ -383,12 +380,12 @@ impl App {
         Ok(())
     }
 
-    fn open_username_channel(&mut self, id: Uuid) -> anyhow::Result<()> {
+    fn open_resolved_channel(&mut self, id: Uuid) -> anyhow::Result<()> {
         let channel_id = ChannelId::User(id);
         if id == self.user_id {
             self.ensure_own_channel_exists();
         } else if self.channel(channel_id).is_none() {
-            // Usernames can be reassigned. Never store a lookup as an identity label.
+            // Usernames and numbers can be reassigned. Never store a lookup as an identity label.
             let name = self.name_by_id_cached(id);
             self.store_channel(Channel::direct(id, &name));
         }

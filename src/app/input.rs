@@ -12,15 +12,25 @@ use image::{ImageBuffer, ImageEncoder, Rgba};
 use presage::libsignal_service::sender::AttachmentSpec;
 use tracing::{error, info};
 
-use crate::channels::UsernameLookup;
+use crate::channels::RecipientLookup;
 use crate::command::{
     Command, DirectionVertical, MoveAmountText, MoveAmountVisual, MoveDirection, Widget, WindowMode,
 };
 use crate::data::{ChannelId, Message};
+use crate::signal::Recipient;
 use crate::storage::MessageId;
 use crate::util::{ATTACHMENT_REGEX, URL_REGEX};
 
 use super::{App, HandleReactionOptions, open_file, open_url, to_emoji};
+
+fn parse_phone(input: &str) -> Option<phonenumber::PhoneNumber> {
+    let digits = input.strip_prefix('+')?;
+    if !(1..=15).contains(&digits.len()) || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let phone = phonenumber::parse(None, input).ok()?;
+    (phone.is_valid() && phone.to_string() == input).then_some(phone)
+}
 
 impl App {
     async fn on_command(&mut self, command: Command) -> anyhow::Result<()> {
@@ -67,10 +77,12 @@ impl App {
                 self.delete_selected_message();
             }
             Command::ToggleChannelModal => {
-                if !self.select_channel.is_shown {
+                if self.select_channel.is_shown {
+                    self.select_channel.close();
+                } else {
                     self.select_channel.reset(&*self.storage);
+                    self.select_channel.is_shown = true;
                 }
-                self.select_channel.is_shown = !self.select_channel.is_shown;
             }
             Command::ToggleMultiline => {
                 self.is_multiline_input = !self.is_multiline_input;
@@ -144,9 +156,8 @@ impl App {
                             // input is empty
                             self.try_open_url_or_file();
                         }
-                    } else if let Some(username) = self.select_channel.input.data.strip_prefix('@')
-                    {
-                        self.lookup_username(username.to_owned());
+                    } else if self.select_channel.is_lookup() {
+                        self.lookup_recipient();
                     } else if let Some(channel_id) =
                         self.select_channel.selected_channel_id().copied()
                     {
@@ -168,23 +179,34 @@ impl App {
         Ok(())
     }
 
-    fn lookup_username(&mut self, username: String) {
-        if matches!(self.select_channel.lookup, UsernameLookup::Pending { .. }) {
+    fn lookup_recipient(&mut self) {
+        if matches!(self.select_channel.lookup, RecipientLookup::Pending { .. }) {
             return;
         }
-        let request_id = uuid::Uuid::new_v4();
-        self.select_channel.lookup = UsernameLookup::Pending {
-            request_id,
-            input: self.select_channel.input.data.clone(),
+        let input = &self.select_channel.input.data;
+        let recipient = if let Some(username) = input.strip_prefix('@') {
+            Recipient::Username(username.to_owned())
+        } else if let Some(phone) = parse_phone(input) {
+            Recipient::Phone(phone)
+        } else {
+            self.select_channel.lookup = RecipientLookup::InvalidPhone;
+            return;
         };
-        let response = self.signal_manager.lookup_username(username);
+        let response = self.signal_manager.lookup_recipient(recipient);
+        let (cancel, cancelled) = tokio::sync::oneshot::channel();
+        let request_id = uuid::Uuid::new_v4();
+        self.select_channel.lookup = RecipientLookup::Pending {
+            request_id,
+            _cancel: cancel,
+        };
         let tx = self.event_tx.clone();
         tokio::spawn(async move {
-            let result = response
-                .await
-                .context("username lookup interrupted")
-                .flatten();
-            let _ = tx.send(crate::event::Event::UsernameResolved { request_id, result });
+            let result = tokio::select! {
+                biased;
+                _ = cancelled => return,
+                result = response => result.unwrap_or(Err(())),
+            };
+            let _ = tx.send(crate::event::Event::RecipientResolved { request_id, result });
         });
     }
 
@@ -195,7 +217,7 @@ impl App {
             .iter()
             .position(|channel| channel.id == channel_id)
             .context("channel disappeared during channel select popup")?;
-        self.select_channel.is_shown = false;
+        self.select_channel.close();
         let old = self.selected_channel_id();
         if old != Some(channel_id) {
             self.reset_editing();
