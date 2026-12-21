@@ -13,9 +13,9 @@ pub enum Event {
         message_id: MessageId,
         attachment: anyhow::Result<Attachment>,
     },
-    UsernameResolved {
+    RecipientResolved {
         request_id: Uuid,
-        result: anyhow::Result<Option<Uuid>>,
+        result: Result<Option<Uuid>, ()>,
     },
     ProfileNameResolved {
         user_id: Uuid,

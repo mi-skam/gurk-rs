@@ -76,8 +76,9 @@ pub fn draw(f: &mut Frame, app: &mut App) {
 }
 
 fn draw_select_channel_popup(f: &mut Frame, select_channel: &mut SelectChannel) {
-    use crate::channels::UsernameLookup;
+    use crate::channels::RecipientLookup;
 
+    let phone = select_channel.is_phone_query();
     let area = centered_rect(60, 60, f.area());
     let chunks = Layout::default()
         .constraints([Constraint::Length(1 + 2), Constraint::Min(0)])
@@ -88,13 +89,18 @@ fn draw_select_channel_popup(f: &mut Frame, select_channel: &mut SelectChannel) 
         Block::default()
             .borders(Borders::ALL)
             .title(match select_channel.lookup {
-                UsernameLookup::Idle if select_channel.input.data.starts_with('@') => {
+                RecipientLookup::Idle if select_channel.input.data.starts_with('@') => {
                     "Enter: look up exact username"
                 }
-                UsernameLookup::Idle => "Chats, contacts or @username.42",
-                UsernameLookup::Pending { .. } => "Looking up username…",
-                UsernameLookup::NotFound => "Username not found",
-                UsernameLookup::Failed => "Username lookup failed",
+                RecipientLookup::Idle if phone => "Enter: look up exact +E.164 number",
+                RecipientLookup::Idle => "Chats, contacts, @username.42 or +E.164",
+                RecipientLookup::InvalidPhone => "Invalid number: use +countrycode and digits",
+                RecipientLookup::Pending { .. } if phone => "Looking up number…",
+                RecipientLookup::NotFound if phone => "No discoverable match",
+                RecipientLookup::Failed if phone => "Phone lookup failed",
+                RecipientLookup::Pending { .. } => "Looking up username…",
+                RecipientLookup::NotFound => "Username not found",
+                RecipientLookup::Failed => "Username lookup failed",
             }),
     );
     f.render_widget(input, chunks[0]);
@@ -154,7 +160,7 @@ fn draw_channels(f: &mut Frame, app: &mut App, area: Rect) {
 
     if no_channels {
         f.render_widget(
-            Paragraph::new("No chats yet\nPress Ctrl-P to find a contact or @username.42")
+            Paragraph::new("No chats yet\nPress Ctrl-P for contacts, @username.42 or +E.164")
                 .wrap(Wrap { trim: true })
                 .centered()
                 .block(Block::default().padding(Padding::top(area.height / 2))),

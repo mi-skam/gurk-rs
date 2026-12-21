@@ -5,13 +5,15 @@ use crate::input::Input;
 use crate::storage::Storage;
 
 #[derive(Default)]
-pub(crate) enum UsernameLookup {
+pub(crate) enum RecipientLookup {
     #[default]
     Idle,
     Pending {
         request_id: uuid::Uuid,
-        input: String,
+        // Dropping the pending state on edit or close cancels the request.
+        _cancel: tokio::sync::oneshot::Sender<()>,
     },
+    InvalidPhone,
     NotFound,
     Failed,
 }
@@ -19,7 +21,7 @@ pub(crate) enum UsernameLookup {
 #[derive(Default)]
 pub(crate) struct SelectChannel {
     pub is_shown: bool,
-    pub lookup: UsernameLookup,
+    pub lookup: RecipientLookup,
     pub input: Input,
     pub state: ListState,
     items: Vec<ItemData>,
@@ -40,8 +42,24 @@ impl ItemData {
 }
 
 impl SelectChannel {
+    pub fn is_phone_query(&self) -> bool {
+        // Reserve even malformed phone queries so Enter cannot select a local chat.
+        self.input.data.trim_start().starts_with('+')
+    }
+
+    pub fn is_lookup(&self) -> bool {
+        self.input.data.starts_with('@') || self.is_phone_query()
+    }
+
+    pub fn close(&mut self) {
+        self.is_shown = false;
+        self.lookup = RecipientLookup::Idle;
+        self.input.take();
+        self.filtered_input = None;
+    }
+
     pub fn reset(&mut self, storage: &dyn Storage) {
-        self.lookup = UsernameLookup::Idle;
+        self.lookup = RecipientLookup::Idle;
         self.input.take();
         self.items.clear();
         self.filtered_index.clear();
@@ -94,14 +112,18 @@ impl SelectChannel {
 
     // Navigation and Enter can arrive before the next draw.
     fn filter_by_input(&mut self) {
+        if self.is_lookup() {
+            self.filtered_input = None;
+            self.filtered_index.clear();
+            self.state = ListState::default();
+            return;
+        }
         if self.filtered_input.as_ref() == Some(&self.input.data) {
             return;
         }
         let query = self.input.data.to_lowercase();
         let index = self.items.iter().enumerate().filter_map(|(idx, item)| {
-            (!query.starts_with('@')
-                && (query.is_empty() || item.name.to_lowercase().contains(&query)))
-            .then_some(idx)
+            (query.is_empty() || item.name.to_lowercase().contains(&query)).then_some(idx)
         });
         self.filtered_index.clear();
         self.filtered_index.extend(index);

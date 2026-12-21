@@ -87,8 +87,14 @@ libraries that are not available on crates.io.
 Press **Ctrl-P** to search recent chats and synced contacts by name. Contacts
 without messages are marked `[contact]`. Select one and press **Enter** to
 open the conversation. To look up someone by exact Signal username instead,
-enter `@name.42` (including their digits) and press **Enter**. Typing alone
-does not contact Signal. Opening a conversation does not send a message.
+enter `@name.42` (including their digits) and press **Enter**.
+
+For a phone lookup, enter one international number beginning with `+` and the
+country code, using digits only after `+` (for example `+12025550123`). Press
+**Enter** to request a lookup from Signal. Typing alone does not run a lookup.
+**Esc** closes the picker and ignores late replies. Opening a chat does not
+send a message. “No discoverable match” can reflect the recipient’s privacy
+settings; ask for their Signal username instead.
 
 Gurk requests contacts from your primary device once a day while connected.
 Run `gurk --sync-contacts` to request them on startup without relinking.
@@ -129,7 +135,7 @@ by the primary device can appear this way.
   * `alt+Down / alt+j / PgDown` Select next message.
   * `ctrl+j / Up` Select previous channel.
   * `ctrl+k / Down` Select next channel.
-  * `ctrl+p` Search chats and contacts or enter an exact Signal username.
+  * `ctrl+p` Search chats and contacts or enter an exact Signal username or international phone number.
   * `alt+m` Toggle mute for the selected channel (silences notifications; muted channels are marked with `[M]`).
 * Clipboard
   * `alt+y` Copy selected message to clipboard.
