@@ -76,6 +76,8 @@ pub fn draw(f: &mut Frame, app: &mut App) {
 }
 
 fn draw_select_channel_popup(f: &mut Frame, select_channel: &mut SelectChannel) {
+    use crate::channels::UsernameLookup;
+
     let area = centered_rect(60, 60, f.area());
     let chunks = Layout::default()
         .constraints([Constraint::Length(1 + 2), Constraint::Min(0)])
@@ -85,7 +87,15 @@ fn draw_select_channel_popup(f: &mut Frame, select_channel: &mut SelectChannel) 
     let input = Paragraph::new(Text::from(select_channel.input.data.clone())).block(
         Block::default()
             .borders(Borders::ALL)
-            .title("Select channel"),
+            .title(match select_channel.lookup {
+                UsernameLookup::Idle if select_channel.input.data.starts_with('@') => {
+                    "Enter: look up exact username"
+                }
+                UsernameLookup::Idle => "Chats, contacts or @username.42",
+                UsernameLookup::Pending { .. } => "Looking up username…",
+                UsernameLookup::NotFound => "Username not found",
+                UsernameLookup::Failed => "Username lookup failed",
+            }),
     );
     f.render_widget(input, chunks[0]);
     let cursor = &select_channel.input.cursor;
@@ -93,16 +103,16 @@ fn draw_select_channel_popup(f: &mut Frame, select_channel: &mut SelectChannel) 
         chunks[0].x + cursor.col as u16 + 1,
         chunks[0].y + cursor.line as u16 + 1,
     ));
-    let items: Vec<_> = select_channel.filtered_names().map(ListItem::new).collect();
-    match select_channel.state.selected() {
-        Some(idx) if items.len() <= idx => {
-            select_channel.state.select(items.len().checked_sub(1));
-        }
-        None if !items.is_empty() => {
-            select_channel.state.select(Some(0));
-        }
-        _ => (),
-    }
+    let items: Vec<_> = select_channel
+        .filtered_items()
+        .map(|item| {
+            if item.is_unused_contact() {
+                ListItem::new(format!("{} [contact]", item.name))
+            } else {
+                ListItem::new(item.name.clone())
+            }
+        })
+        .collect();
     let list = List::new(items)
         .block(Block::default().borders(Borders::ALL))
         .highlight_style(Style::default().reversed());
@@ -144,7 +154,7 @@ fn draw_channels(f: &mut Frame, app: &mut App, area: Rect) {
 
     if no_channels {
         f.render_widget(
-            Paragraph::new("No channels\n(Channels will be added on incoming messages)")
+            Paragraph::new("No chats yet\nPress Ctrl-P to find a contact or @username.42")
                 .wrap(Wrap { trim: true })
                 .centered()
                 .block(Block::default().padding(Padding::top(area.height / 2))),

@@ -82,6 +82,19 @@ location][config-location]. For the configuration directives, see [`src/config.r
 Note: The binary cannot be published on crates.io, because it depends on several official Signal
 libraries that are not available on crates.io.
 
+## Finding people
+
+Press **Ctrl-P** to search recent chats and synced contacts by name. Contacts
+without messages are marked `[contact]`. Select one and press **Enter** to
+open the conversation. To look up someone by exact Signal username instead,
+enter `@name.42` (including their digits) and press **Enter**. Typing alone
+does not contact Signal. Opening a conversation does not send a message.
+
+Gurk requests contacts from your primary device once a day while connected.
+Run `gurk --sync-contacts` to request them on startup without relinking.
+A sync adds named contacts, not historical messages. Only contacts shared
+by the primary device can appear this way.
+
 ## Chat
 
 [![chat-qr](chat-qr.png)][chat-link]
@@ -116,7 +129,7 @@ libraries that are not available on crates.io.
   * `alt+Down / alt+j / PgDown` Select next message.
   * `ctrl+j / Up` Select previous channel.
   * `ctrl+k / Down` Select next channel.
-  * `ctrl+p` Open / close channel selection popup.
+  * `ctrl+p` Search chats and contacts or enter an exact Signal username.
   * `alt+m` Toggle mute for the selected channel (silences notifications; muted channels are marked with `[M]`).
 * Clipboard
   * `alt+y` Copy selected message to clipboard.

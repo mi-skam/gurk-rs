@@ -13,6 +13,10 @@ pub enum Event {
         message_id: MessageId,
         attachment: anyhow::Result<Attachment>,
     },
+    UsernameResolved {
+        request_id: Uuid,
+        result: anyhow::Result<Option<Uuid>>,
+    },
     ProfileNameResolved {
         user_id: Uuid,
         name: Option<String>,

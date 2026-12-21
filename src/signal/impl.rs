@@ -4,26 +4,24 @@ use std::{path::PathBuf, pin::Pin};
 
 use anyhow::Context;
 use async_trait::async_trait;
+use presage::libsignal_service::content::ContentBody;
 use presage::libsignal_service::prelude::ProfileKey;
 use presage::libsignal_service::protocol::ServiceId;
 use presage::libsignal_service::sender::AttachmentSpec;
 use presage::manager::Registered;
 use presage::model::contacts::Contact;
 use presage::model::groups::Group;
+use presage::model::messages::Received;
 use presage::proto::data_message::{Delete, Quote, Reaction};
 use presage::proto::{
     AttachmentPointer, DataMessage, EditMessage, GroupContextV2, ReceiptMessage, SyncMessage,
 };
 use presage::store::ContentsStore;
-use presage::{
-    libsignal_service::content::{Content, ContentBody},
-    model::messages::Received,
-};
 use presage_store_sqlite::SqliteStore;
 use sha2::Digest;
 use tokio::sync::oneshot;
-use tokio_stream::{Stream, StreamExt};
-use tracing::{error, warn};
+use tokio_stream::Stream;
+use tracing::error;
 use uuid::Uuid;
 
 use crate::data::{Channel, ChannelId, GroupData, Message};
@@ -67,6 +65,24 @@ impl SignalManager for PresageManager {
 
     fn user_id(&self) -> Uuid {
         self.manager.registration_data().service_ids.aci
+    }
+
+    fn lookup_username(&self, username: String) -> oneshot::Receiver<anyhow::Result<Option<Uuid>>> {
+        let mut manager = self.manager.clone();
+        let (tx, rx) = oneshot::channel();
+        self.local_pool.spawn(move || async move {
+            let result = async {
+                let aci = tokio::time::timeout(
+                    std::time::Duration::from_secs(20),
+                    manager.lookup_username(&username),
+                )
+                .await??;
+                Ok(aci.map(Uuid::from))
+            }
+            .await;
+            let _ = tx.send(result);
+        });
+        rx
     }
 
     async fn resolve_group(
@@ -477,24 +493,13 @@ impl SignalManager for PresageManager {
         self.manager.store().contact_by_id(&id).await.ok()?
     }
 
-    async fn receive_messages(
-        &mut self,
-    ) -> anyhow::Result<Pin<Box<dyn Stream<Item = Box<Content>>>>> {
-        Ok(Box::pin(self.manager.receive_messages().await?.filter_map(
-            |received| match received {
-                Received::Content(content) => Some(content),
-                Received::QueueEmpty => None,
-                Received::Contacts { .. } => {
-                    // TODO: <https://github.com/boxdot/gurk-rs/issues/349>
-                    warn!("Received contacts, but not implemented yet");
-                    None
-                }
-                Received::DecryptionError(service_id) => {
-                    error!(?service_id, "Received decryption error");
-                    None
-                }
-            },
-        )))
+    async fn request_contacts(&mut self) -> anyhow::Result<()> {
+        self.manager.request_contacts().await?;
+        Ok(())
+    }
+
+    async fn receive_messages(&mut self) -> anyhow::Result<Pin<Box<dyn Stream<Item = Received>>>> {
+        Ok(Box::pin(self.manager.receive_messages().await?))
     }
 
     async fn contacts(&self) -> Box<dyn Iterator<Item = Contact>> {

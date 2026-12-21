@@ -4,10 +4,10 @@ use std::path::PathBuf;
 use std::pin::Pin;
 
 use async_trait::async_trait;
-use presage::libsignal_service::content::Content;
 use presage::libsignal_service::sender::AttachmentSpec;
 use presage::model::contacts::Contact;
 use presage::model::groups::Group;
+use presage::model::messages::Received;
 use presage::proto::AttachmentPointer;
 use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
@@ -25,6 +25,16 @@ pub trait SignalManager {
     fn clone_boxed(&self) -> Box<dyn SignalManager>;
 
     fn user_id(&self) -> Uuid;
+
+    /// Resolve an exact Signal username without the leading @.
+    fn lookup_username(
+        &self,
+        _username: String,
+    ) -> oneshot::Receiver<anyhow::Result<Option<Uuid>>> {
+        let (tx, rx) = oneshot::channel();
+        let _ = tx.send(Err(anyhow::anyhow!("username lookup unavailable")));
+        rx
+    }
 
     async fn resolve_group(
         &mut self,
@@ -65,9 +75,9 @@ pub trait SignalManager {
 
     async fn contact(&self, id: Uuid) -> Option<Contact>;
 
-    async fn receive_messages(
-        &mut self,
-    ) -> anyhow::Result<Pin<Box<dyn Stream<Item = Box<Content>>>>>;
+    async fn request_contacts(&mut self) -> anyhow::Result<()>;
+
+    async fn receive_messages(&mut self) -> anyhow::Result<Pin<Box<dyn Stream<Item = Received>>>>;
 
     async fn contacts(&self) -> Box<dyn Iterator<Item = Contact>>;
     async fn groups(&self) -> Box<dyn Iterator<Item = (GroupMasterKeyBytes, Group)>>;
