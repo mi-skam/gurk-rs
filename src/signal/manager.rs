@@ -26,6 +26,16 @@ pub trait SignalManager {
 
     fn user_id(&self) -> Uuid;
 
+    /// Resolve an exact Signal username without the leading @.
+    fn lookup_username(
+        &self,
+        _username: String,
+    ) -> oneshot::Receiver<anyhow::Result<Option<Uuid>>> {
+        let (tx, rx) = oneshot::channel();
+        let _ = tx.send(Err(anyhow::anyhow!("username lookup unavailable")));
+        rx
+    }
+
     async fn resolve_group(
         &mut self,
         master_key_bytes: GroupMasterKeyBytes,

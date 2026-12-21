@@ -5,8 +5,21 @@ use crate::input::Input;
 use crate::storage::Storage;
 
 #[derive(Default)]
+pub(crate) enum UsernameLookup {
+    #[default]
+    Idle,
+    Pending {
+        request_id: uuid::Uuid,
+        input: String,
+    },
+    NotFound,
+    Failed,
+}
+
+#[derive(Default)]
 pub(crate) struct SelectChannel {
     pub is_shown: bool,
+    pub lookup: UsernameLookup,
     pub input: Input,
     pub state: ListState,
     items: Vec<ItemData>,
@@ -28,6 +41,7 @@ impl ItemData {
 
 impl SelectChannel {
     pub fn reset(&mut self, storage: &dyn Storage) {
+        self.lookup = UsernameLookup::Idle;
         self.input.take();
         let items = storage.channels().into_iter().map(|channel| ItemData {
             channel_id: channel.id,
@@ -71,7 +85,9 @@ impl SelectChannel {
         }
         let query = self.input.data.to_lowercase();
         let index = self.items.iter().enumerate().filter_map(|(idx, item)| {
-            (query.is_empty() || item.name.to_lowercase().contains(&query)).then_some(idx)
+            (!query.starts_with('@')
+                && (query.is_empty() || item.name.to_lowercase().contains(&query)))
+            .then_some(idx)
         });
         self.filtered_index.clear();
         self.filtered_index.extend(index);

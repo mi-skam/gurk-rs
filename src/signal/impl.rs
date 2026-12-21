@@ -69,6 +69,24 @@ impl SignalManager for PresageManager {
         self.manager.registration_data().service_ids.aci
     }
 
+    fn lookup_username(&self, username: String) -> oneshot::Receiver<anyhow::Result<Option<Uuid>>> {
+        let mut manager = self.manager.clone();
+        let (tx, rx) = oneshot::channel();
+        self.local_pool.spawn(move || async move {
+            let result = async {
+                let aci = tokio::time::timeout(
+                    std::time::Duration::from_secs(20),
+                    manager.lookup_username(&username),
+                )
+                .await??;
+                Ok(aci.map(Uuid::from))
+            }
+            .await;
+            let _ = tx.send(result);
+        });
+        rx
+    }
+
     async fn resolve_group(
         &mut self,
         master_key_bytes: GroupMasterKeyBytes,

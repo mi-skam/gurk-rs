@@ -12,6 +12,7 @@ use image::{ImageBuffer, ImageEncoder, Rgba};
 use presage::libsignal_service::sender::AttachmentSpec;
 use tracing::{error, info};
 
+use crate::channels::UsernameLookup;
 use crate::command::{
     Command, DirectionVertical, MoveAmountText, MoveAmountVisual, MoveDirection, Widget, WindowMode,
 };
@@ -143,21 +144,13 @@ impl App {
                             // input is empty
                             self.try_open_url_or_file();
                         }
-                    } else if self.select_channel.is_shown
-                        && let Some(channel_id) = self.select_channel.selected_channel_id().copied()
+                    } else if let Some(username) = self.select_channel.input.data.strip_prefix('@')
                     {
-                        self.select_channel.is_shown = false;
-                        let old = self.selected_channel_id();
-                        let idx = self
-                            .channels
-                            .items
-                            .iter()
-                            .position(|channel| channel.id == channel_id)
-                            .context("channel disappeared during channel select popup")?;
-                        self.channels.state.select(Some(idx));
-                        let new = self.selected_channel_id();
-                        self.swap_channel_draft(old, new);
-                        self.on_channel_changed();
+                        self.lookup_username(username.to_owned());
+                    } else if let Some(channel_id) =
+                        self.select_channel.selected_channel_id().copied()
+                    {
+                        self.select_from_picker(channel_id)?;
                     }
                 }
                 KeyCode::Esc if !self.reset_editing() => {
@@ -172,6 +165,44 @@ impl App {
                 _ => {}
             }
         }
+        Ok(())
+    }
+
+    fn lookup_username(&mut self, username: String) {
+        if matches!(self.select_channel.lookup, UsernameLookup::Pending { .. }) {
+            return;
+        }
+        let request_id = uuid::Uuid::new_v4();
+        self.select_channel.lookup = UsernameLookup::Pending {
+            request_id,
+            input: self.select_channel.input.data.clone(),
+        };
+        let response = self.signal_manager.lookup_username(username);
+        let tx = self.event_tx.clone();
+        tokio::spawn(async move {
+            let result = response
+                .await
+                .context("username lookup interrupted")
+                .flatten();
+            let _ = tx.send(crate::event::Event::UsernameResolved { request_id, result });
+        });
+    }
+
+    pub(super) fn select_from_picker(&mut self, channel_id: ChannelId) -> anyhow::Result<()> {
+        let idx = self
+            .channels
+            .items
+            .iter()
+            .position(|channel| channel.id == channel_id)
+            .context("channel disappeared during channel select popup")?;
+        self.select_channel.is_shown = false;
+        let old = self.selected_channel_id();
+        if old != Some(channel_id) {
+            self.reset_editing();
+        }
+        self.channels.state.select(Some(idx));
+        self.swap_channel_draft(old, Some(channel_id));
+        self.on_channel_changed();
         Ok(())
     }
 

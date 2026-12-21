@@ -10,6 +10,8 @@ use tokio::sync::mpsc;
 use tracing::{debug, error, warn};
 use uuid::Uuid;
 
+use crate::app::window::MessageWindow;
+use crate::channels::{SelectChannel, UsernameLookup};
 use crate::config::Config;
 use crate::data::{Channel, ChannelId, Message, TypingSet};
 use crate::event::Event;
@@ -23,7 +25,6 @@ use crate::{
     app::channel::ChannelPosition,
     command::{ModeKeybinding, get_keybindings},
 };
-use crate::{app::window::MessageWindow, channels::SelectChannel};
 
 use presage::proto::data_message::Sticker;
 
@@ -159,6 +160,8 @@ impl App {
 
     pub fn get_input(&mut self) -> &mut Input {
         if self.select_channel.is_shown {
+            // Invalidate before any edit, including bracketed paste and edit-then-undo.
+            self.select_channel.lookup = UsernameLookup::Idle;
             &mut self.select_channel.input
         } else {
             &mut self.input
@@ -346,6 +349,29 @@ impl App {
             } => {
                 self.on_attachment_saved(message_id, attachment);
             }
+            Event::UsernameResolved { request_id, result } => {
+                let UsernameLookup::Pending {
+                    request_id: pending,
+                    input,
+                } = &self.select_channel.lookup
+                else {
+                    return Ok(());
+                };
+                if !self.select_channel.is_shown
+                    || *pending != request_id
+                    || *input != self.select_channel.input.data
+                {
+                    return Ok(());
+                }
+                match result {
+                    Ok(Some(id)) => {
+                        self.select_channel.lookup = UsernameLookup::Idle;
+                        self.open_username_channel(id)?;
+                    }
+                    Ok(None) => self.select_channel.lookup = UsernameLookup::NotFound,
+                    Err(_) => self.select_channel.lookup = UsernameLookup::Failed,
+                }
+            }
             Event::ProfileNameResolved { user_id, name } => {
                 self.resolving_profile_names.remove(&user_id);
                 if let Some(name) = name.filter(|name| !name.is_empty()) {
@@ -355,6 +381,34 @@ impl App {
             Event::ImageLoaded => {} // redrawn after every event
         }
         Ok(())
+    }
+
+    fn open_username_channel(&mut self, id: Uuid) -> anyhow::Result<()> {
+        let channel_id = ChannelId::User(id);
+        if id == self.user_id {
+            self.ensure_own_channel_exists();
+        } else if self.channel(channel_id).is_none() {
+            let mut cache = self.names_cache.take().unwrap_or_default();
+            let name = cache
+                .entry(id)
+                .or_insert_with(|| {
+                    self.storage
+                        .name(id)
+                        .unwrap_or_else(|| self.select_channel.input.data.clone())
+                })
+                .clone();
+            self.names_cache.replace(Some(cache));
+            self.store_channel(Channel {
+                id: channel_id,
+                name,
+                group_data: None,
+                unread_messages: 0,
+                muted: false,
+                typing: TypingSet::SingleTyping(None),
+                expire_timer: None,
+            });
+        }
+        self.select_from_picker(channel_id)
     }
 
     pub(crate) fn is_editing(&self) -> bool {
