@@ -43,16 +43,14 @@ impl SelectChannel {
     pub fn reset(&mut self, storage: &dyn Storage) {
         self.lookup = UsernameLookup::Idle;
         self.input.take();
+        self.items.clear();
+        self.filtered_index.clear();
         self.state = ListState::default();
         self.reload(storage);
     }
 
     pub fn reload(&mut self, storage: &dyn Storage) {
-        let selected = self
-            .state
-            .selected()
-            .and_then(|i| self.filtered_index.get(i))
-            .map(|&i| self.items[i].channel_id);
+        let selected = self.selected_channel_id().copied();
         let items = storage.channels().into_iter().map(|channel| ItemData {
             channel_id: channel.id,
             name: channel.name,

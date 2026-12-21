@@ -388,16 +388,8 @@ impl App {
         if id == self.user_id {
             self.ensure_own_channel_exists();
         } else if self.channel(channel_id).is_none() {
-            let mut cache = self.names_cache.take().unwrap_or_default();
-            let name = cache
-                .entry(id)
-                .or_insert_with(|| {
-                    self.storage
-                        .name(id)
-                        .unwrap_or_else(|| self.select_channel.input.data.clone())
-                })
-                .clone();
-            self.names_cache.replace(Some(cache));
+            // Usernames can be reassigned. Never store a lookup as an identity label.
+            let name = self.name_by_id_cached(id);
             self.store_channel(Channel::direct(id, &name));
         }
         self.select_from_picker(channel_id)

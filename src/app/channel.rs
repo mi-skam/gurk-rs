@@ -30,18 +30,33 @@ pub(crate) struct ChannelPosition {
 
 impl Channel {
     /// Preserve conversation state and meaningful names when importing a contact.
-    pub(crate) fn synced_contact(uuid: Uuid, name: &str, existing: Option<&Self>) -> Option<Self> {
-        if is_placeholder_name(uuid, name) {
+    pub(crate) fn synced_contact(
+        contact: &presage::model::contacts::Contact,
+        existing: Option<&Self>,
+    ) -> Option<Self> {
+        let uuid = contact.uuid;
+        let name = contact.name.trim();
+        let timer = (contact.expire_timer != 0).then_some(contact.expire_timer);
+        if let Some(channel) = existing {
+            let rename =
+                is_placeholder_name(uuid, &channel.name) && !is_placeholder_name(uuid, name);
+            if !rename && (timer.is_none() || channel.expire_timer.is_some()) {
+                return None;
+            }
+            let mut channel = channel.clone();
+            if rename {
+                channel.name = name.to_owned();
+            }
+            channel.expire_timer = channel.expire_timer.or(timer);
+            return Some(channel);
+        }
+        if name.is_empty() || Uuid::parse_str(name) == Ok(uuid) {
             return None;
         }
-        match existing {
-            Some(channel) if !is_placeholder_name(uuid, &channel.name) => None,
-            Some(channel) => Some(Self {
-                name: name.to_owned(),
-                ..channel.clone()
-            }),
-            None => Some(Self::direct(uuid, name)),
-        }
+        Some(Self {
+            expire_timer: timer,
+            ..Self::direct(uuid, name)
+        })
     }
 
     pub(super) fn direct(uuid: Uuid, name: &str) -> Self {
@@ -309,26 +324,21 @@ impl App {
     pub async fn refresh_contacts(&mut self, saved: Option<Vec<Uuid>>) {
         // Presage can save part of a failed batch without returning the saved IDs.
         let saved = saved.map(HashSet::<_>::from_iter);
-        let was_empty = self.channels.items.is_empty();
         for contact in self.signal_manager.contacts().await {
             let uuid = contact.uuid;
             let name = contact.name.trim();
-            if saved.as_ref().is_some_and(|ids| !ids.contains(&uuid))
-                || is_placeholder_name(uuid, name)
-            {
+            if saved.as_ref().is_some_and(|ids| !ids.contains(&uuid)) {
                 continue;
             }
-            self.cache_name_if_missing(uuid, name);
-            if let Some(channel) = Channel::synced_contact(uuid, name, self.channel(uuid.into())) {
+            if !name.is_empty() {
+                self.cache_name_if_missing(uuid, name);
+            }
+            if let Some(channel) = Channel::synced_contact(&contact, self.channel(uuid.into())) {
                 self.store_channel(channel);
             }
         }
         if self.select_channel.is_shown {
             self.select_channel.reload(&*self.storage);
-        }
-        if was_empty && !self.channels.items.is_empty() {
-            self.channels.next();
-            self.on_channel_changed();
         }
     }
 

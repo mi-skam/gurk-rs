@@ -56,6 +56,9 @@ struct Args {
     /// Relinks the device (helpful when device was unlinked)
     #[arg(long)]
     relink: bool,
+    /// Request contacts from the primary device now, even if recently requested
+    #[arg(long)]
+    sync_contacts: bool,
     /// Passphrase to use for encrypting the database
     ///
     /// When omitted, passphrase is read from the config file, passphrase_command, and if missing, prompted for.
@@ -129,7 +132,7 @@ fn main() -> anyhow::Result<()> {
         .worker_threads(2)
         .enable_all()
         .build()?;
-    runtime.block_on(run(config, passphrase, args.relink))
+    runtime.block_on(run(config, passphrase, args.relink, args.sync_contacts))
 }
 
 async fn is_online() -> bool {
@@ -154,7 +157,12 @@ pub enum Event {
     AppEvent(gurk::event::Event),
 }
 
-async fn run(config: Config, passphrase: Passphrase, relink: bool) -> anyhow::Result<()> {
+async fn run(
+    config: Config,
+    passphrase: Passphrase,
+    relink: bool,
+    sync_contacts: bool,
+) -> anyhow::Result<()> {
     fs::create_dir_all(&config.data_dir).context("could not create data dir")?;
     let local_pool = LocalPool::new();
 
@@ -185,7 +193,11 @@ async fn run(config: Config, passphrase: Passphrase, relink: bool) -> anyhow::Re
     app.populate_names_cache().await;
 
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Event>(100);
-    let last_request = app.storage.metadata().contacts_sync_request_at;
+    let last_request = if sync_contacts || relink {
+        None
+    } else {
+        app.storage.metadata().contacts_sync_request_at
+    };
     let inner_tx = tx.clone();
     local_pool.spawn(move || async move {
         let mut backoff = Backoff::new();
@@ -221,11 +233,13 @@ async fn run(config: Config, passphrase: Passphrase, relink: bool) -> anyhow::Re
 
             // Keep polling the same receive stream while the request is in flight.
             let mut request = None;
+            let mut retry_pending = false;
             loop {
                 let event = select! {
                     _ = tokio::time::sleep_until(next_request), if request.is_none() => {
                         // Retain the cooldown even if the connection drops mid-request.
                         next_request = tokio::time::Instant::now() + CONTACT_SYNC_RETRY;
+                        retry_pending = false;
                         let mut manager = signal_manager.clone_boxed();
                         request = Some(Box::pin(async move {
                             tokio::time::timeout(Duration::from_secs(60), manager.request_contacts())
@@ -239,16 +253,22 @@ async fn run(config: Config, passphrase: Passphrase, relink: bool) -> anyhow::Re
                             warn!(%error, "failed to request contacts");
                             continue;
                         }
+                        if retry_pending { continue; }
                         next_request = tokio::time::Instant::now() + CONTACT_SYNC_INTERVAL;
                         Event::ContactsRequested(Utc::now())
                     }
                     received = messages.next() => {
                         let Some(received) = received else { break };
-                        backoff.reset();
                         match received {
-                            Received::Content(content) => Event::Message(content),
+                            Received::Content(content) => {
+                                backoff.reset();
+                                Event::Message(content)
+                            }
                             Received::Contacts { saved, .. } => {
-                                if saved.is_none() {
+                                if saved.is_some() {
+                                    backoff.reset();
+                                } else {
+                                    retry_pending = true;
                                     warn!("failed to save all contacts, scheduling retry");
                                     next_request = tokio::time::Instant::now() + CONTACT_SYNC_RETRY;
                                 }
@@ -462,7 +482,14 @@ async fn run(config: Config, passphrase: Passphrase, relink: bool) -> anyhow::Re
                 };
                 break;
             }
-            Some(Event::ContactsReceived(saved)) => app.refresh_contacts(saved).await,
+            Some(Event::ContactsReceived(saved)) => {
+                if saved.is_none() {
+                    let mut metadata = app.storage.metadata();
+                    metadata.contacts_sync_request_at = None;
+                    app.storage.store_metadata(&metadata);
+                }
+                app.refresh_contacts(saved).await;
+            }
             Some(Event::ContactsRequested(at)) => {
                 let mut metadata = app.storage.metadata();
                 metadata.contacts_sync_request_at.replace(at);

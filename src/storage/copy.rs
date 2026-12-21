@@ -10,9 +10,7 @@ use super::Storage;
 pub async fn sync_from_signal(manager: &dyn SignalManager, storage: &mut dyn Storage) {
     for contact in manager.contacts().await {
         let existing = storage.channel(contact.uuid.into());
-        if let Some(channel) =
-            Channel::synced_contact(contact.uuid, contact.name.trim(), existing.as_ref())
-        {
+        if let Some(channel) = Channel::synced_contact(&contact, existing.as_ref()) {
             storage.store_channel(&channel);
         }
     }
