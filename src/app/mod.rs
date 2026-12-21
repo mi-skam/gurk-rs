@@ -398,15 +398,7 @@ impl App {
                 })
                 .clone();
             self.names_cache.replace(Some(cache));
-            self.store_channel(Channel {
-                id: channel_id,
-                name,
-                group_data: None,
-                unread_messages: 0,
-                muted: false,
-                typing: TypingSet::SingleTyping(None),
-                expire_timer: None,
-            });
+            self.store_channel(Channel::direct(id, &name));
         }
         self.select_from_picker(channel_id)
     }

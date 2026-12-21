@@ -43,6 +43,16 @@ impl SelectChannel {
     pub fn reset(&mut self, storage: &dyn Storage) {
         self.lookup = UsernameLookup::Idle;
         self.input.take();
+        self.state = ListState::default();
+        self.reload(storage);
+    }
+
+    pub fn reload(&mut self, storage: &dyn Storage) {
+        let selected = self
+            .state
+            .selected()
+            .and_then(|i| self.filtered_index.get(i))
+            .map(|&i| self.items[i].channel_id);
         let items = storage.channels().into_iter().map(|channel| ItemData {
             channel_id: channel.id,
             name: channel.name,
@@ -60,6 +70,13 @@ impl SelectChannel {
 
         self.filtered_input = None;
         self.filter_by_input();
+        if let Some(id) = selected {
+            let index = self
+                .filtered_index
+                .iter()
+                .position(|&i| self.items[i].channel_id == id);
+            self.state.select(index);
+        }
     }
 
     pub fn prev(&mut self) {
@@ -71,10 +88,9 @@ impl SelectChannel {
 
     pub fn next(&mut self) {
         self.filter_by_input();
-        if let Some(idx) = self.state.selected()
-            && idx + 1 < self.filtered_index.len()
-        {
-            self.state.select(Some(idx + 1));
+        let next = self.state.selected().map_or(0, |i| i + 1);
+        if next < self.filtered_index.len() {
+            self.state.select(Some(next));
         }
     }
 
