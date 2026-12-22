@@ -1,12 +1,12 @@
-use anyhow::{Context, Result, bail};
-use dialoguer::Select;
+use super::transfer::{HistoryReview, Resolution};
+use anyhow::{Context, Result};
 use futures::TryStreamExt;
 use sqlx::{SqliteConnection, query, query_as, query_scalar};
 use uuid::Uuid;
 
 use super::encoding::BlobData;
 
-pub(super) async fn update(db: &mut SqliteConnection) -> Result<()> {
+pub(super) async fn update(db: &mut SqliteConnection, review: &impl HistoryReview) -> Result<()> {
     let chats = query(
         "INSERT INTO main.channels SELECT * FROM incoming.channels WHERE true
          ON CONFLICT(id) DO NOTHING",
@@ -22,9 +22,22 @@ pub(super) async fn update(db: &mut SqliteConnection) -> Result<()> {
     .await?
     .rows_affected();
 
-    let conflicts = plan(db).await?;
-    if !conflicts.is_empty() {
-        resolve(db, &conflicts).await?;
+    let (conflicts, skipped) = plan(db).await?;
+    let mode = review.conflicts(conflicts.len(), skipped)?;
+    for (index, &id) in conflicts.iter().enumerate() {
+        let take = match mode {
+            Resolution::Keep => false,
+            Resolution::Take => true,
+            Resolution::Review => match preview(db, id).await? {
+                Some(conflict) => review.review(index + 1, conflicts.len(), conflict)?,
+                None => false,
+            },
+        };
+        query("UPDATE temp.merge_plan SET take = ? WHERE id = ?")
+            .bind(take)
+            .bind(id)
+            .execute(&mut *db)
+            .await?;
     }
 
     // Text-only transfers omit attachments and formatting, even for unchanged messages.
@@ -65,11 +78,11 @@ pub(super) async fn update(db: &mut SqliteConnection) -> Result<()> {
     .execute(&mut *db)
     .await?;
     query("DROP TABLE temp.merge_plan").execute(db).await?;
-    println!("Added {chats} chats and {names} names. Added or updated {changed} message rows.");
+    review.updated(chats, names, changed);
     Ok(())
 }
 
-async fn plan(db: &mut SqliteConnection) -> Result<Vec<i64>> {
+async fn plan(db: &mut SqliteConnection) -> Result<(Vec<i64>, u64)> {
     // NULL take means an unchanged duplicate or an unresolved conflict.
     query(
         "CREATE TEMP TABLE merge_plan (
@@ -114,13 +127,7 @@ async fn plan(db: &mut SqliteConnection) -> Result<Vec<i64>> {
     let total: i64 = query_scalar("SELECT COUNT(*) FROM incoming.messages")
         .fetch_one(&mut *db)
         .await?;
-    let conflicts = conflicts(db).await?;
-    println!(
-        "{} message conflicts, {} protected or unsafe rows skipped.",
-        conflicts.len(),
-        u64::try_from(total)? - eligible
-    );
-    Ok(conflicts)
+    Ok((conflicts(db).await?, u64::try_from(total)? - eligible))
 }
 
 type Reactions = Option<BlobData<Vec<(Uuid, String)>>>;
@@ -155,92 +162,38 @@ async fn conflicts(db: &mut SqliteConnection) -> Result<Vec<i64>> {
     Ok(ids)
 }
 
-async fn resolve(db: &mut SqliteConnection, ids: &[i64]) -> Result<()> {
-    let mode = Select::new()
-        .with_prompt("Resolve message conflicts")
-        .items([
-            "Keep all local",
-            "Use all incoming",
-            "Review individually",
-            "Cancel",
-        ])
-        .default(0)
-        .interact_opt()?;
-    for (index, &id) in ids.iter().enumerate() {
-        let take = match mode {
-            Some(0) => false,
-            Some(1) => true,
-            Some(2) => review(db, id, index + 1, ids.len()).await?,
-            _ => bail!("History update cancelled"),
-        };
-        query("UPDATE temp.merge_plan SET take = ? WHERE id = ?")
-            .bind(take)
-            .bind(id)
-            .execute(&mut *db)
-            .await?;
-    }
-    Ok(())
+pub(crate) struct Conflict {
+    pub chat: String,
+    pub time: i64,
+    pub edit: bool,
+    pub local: Version,
+    pub incoming: Version,
 }
 
-const CHAT_PREVIEW: usize = 32;
-const BODY_PREVIEW: usize = 80;
-
 #[derive(sqlx::FromRow)]
-struct Version {
-    body: Option<String>,
-    deleted: bool,
-    edited: bool,
-    quote: Option<i64>,
+pub(crate) struct Version {
+    pub body: Option<String>,
+    pub deleted: bool,
+    pub edited: bool,
+    pub quote: Option<i64>,
     reactions: Reactions,
-    files: bool,
-    ranges: bool,
-    previews: bool,
+    pub files: bool,
+    pub ranges: bool,
+    pub previews: bool,
 }
 
 impl Version {
-    fn label(self, side: &str) -> String {
-        if self.deleted {
-            return format!("{side} [deleted]");
-        }
-        let body: String = self
-            .body
-            .as_deref()
-            .unwrap_or_default()
-            .escape_debug()
-            .take(BODY_PREVIEW)
-            .collect();
-        let mut label = format!("{side} \"{body}\"");
-        if self.edited {
-            label.push_str(" [edited]");
-        }
-        if let Some(time) = self.quote {
-            label.push_str(&format!(" [quotes {time}]"));
-        }
-        for (present, tag) in [
-            (self.files, " [attachments]"),
-            (self.ranges, " [formatting]"),
-            (self.previews, " [link preview]"),
-        ] {
-            if present {
-                label.push_str(tag);
-            }
-        }
-        if let Some(BlobData(reactions)) = self.reactions
-            && !reactions.is_empty()
-        {
-            let sample: String = reactions
-                .iter()
-                .take(5)
-                .flat_map(|(_, r)| r.escape_debug())
-                .take(24)
-                .collect();
-            label.push_str(&format!(" [reactions: {} {sample}]", reactions.len()));
-        }
-        label
+    pub const CHAT_LIMIT: usize = 32;
+    pub const BODY_LIMIT: usize = 80;
+
+    pub fn reactions(&self) -> &[(Uuid, String)] {
+        self.reactions
+            .as_ref()
+            .map_or(&[], |data| data.0.as_slice())
     }
 }
 
-async fn review(db: &mut SqliteConnection, id: i64, n: usize, total: usize) -> Result<bool> {
+async fn preview(db: &mut SqliteConnection, id: i64) -> Result<Option<Conflict>> {
     let (chat, time, edit, rejected): (String, i64, Option<i64>, bool) = query_as(
         "SELECT substr(c.name, 1, ?2), i.arrived_at, i.edit, root.take IS false
          FROM temp.merge_plan p JOIN incoming.messages i ON i.rowid = p.id
@@ -248,14 +201,12 @@ async fn review(db: &mut SqliteConnection, id: i64, n: usize, total: usize) -> R
          LEFT JOIN temp.merge_plan root ON root.id = p.original WHERE p.id = ?1",
     )
     .bind(id)
-    .bind(CHAT_PREVIEW as i64)
+    .bind(Version::CHAT_LIMIT as i64)
     .fetch_one(&mut *db)
     .await?;
     if rejected {
-        return Ok(false);
+        return Ok(None);
     }
-    let chat: String = chat.escape_debug().take(CHAT_PREVIEW).collect();
-    let kind = if edit.is_some() { "edit" } else { "message" };
     let mut versions = query_as::<_, Version>(
         "WITH versions AS (
              SELECT m.message, m.deleted, m.edited, m.quote, m.reactions, m.attachments,
@@ -273,26 +224,19 @@ async fn review(db: &mut SqliteConnection, id: i64, n: usize, total: usize) -> R
          FROM versions ORDER BY side",
     )
     .bind(id)
-    .bind(BODY_PREVIEW as i64)
+    .bind(Version::BODY_LIMIT as i64)
     .fetch(db);
-    let mut choices = Vec::new();
-    for side in ["Local", "Incoming"] {
-        let version = versions
+    Ok(Some(Conflict {
+        chat,
+        time,
+        edit: edit.is_some(),
+        local: versions
             .try_next()
             .await?
-            .context("missing conflict version")?;
-        choices.push(version.label(side));
-    }
-    choices.push("Cancel update".into());
-    match Select::new()
-        .with_prompt(format!("Conflict {n} of {total} in {chat}, {kind} {time}"))
-        .items(choices)
-        .default(0)
-        .report(false)
-        .interact_opt()?
-    {
-        Some(0) => Ok(false),
-        Some(1) => Ok(true),
-        _ => bail!("History update cancelled"),
-    }
+            .context("missing local message")?,
+        incoming: versions
+            .try_next()
+            .await?
+            .context("missing incoming message")?,
+    }))
 }

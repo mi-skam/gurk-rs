@@ -1,7 +1,6 @@
 use std::path::Path;
 
 use anyhow::{Result, anyhow, ensure};
-use dialoguer::{Confirm, Select};
 use sqlx::{
     Connection, SqliteConnection, query, query_scalar, raw_sql, sqlite::SqliteConnectOptions,
 };
@@ -16,23 +15,18 @@ pub enum HistoryAction {
     Replace,
 }
 
-impl HistoryAction {
-    pub fn choose() -> Result<Option<Self>> {
-        let choice = Select::new()
-            .with_prompt("How would you like to import your message history?")
-            .items([
-                "Update — keep local history and review conflicts",
-                "Replace — discard local-only messages",
-                "Cancel",
-            ])
-            .default(0)
-            .interact_opt()?;
-        Ok(match choice {
-            Some(0) => Some(Self::Update),
-            Some(1) => Some(Self::Replace),
-            _ => None,
-        })
-    }
+pub(crate) enum Resolution {
+    Keep,
+    Take,
+    Review,
+}
+
+pub(crate) trait HistoryReview {
+    fn summary(&self, local: i64, incoming: i64, only: i64);
+    fn conflicts(&self, count: usize, skipped: u64) -> Result<Resolution>;
+    fn review(&self, n: usize, total: usize, conflict: merge::Conflict) -> Result<bool>;
+    fn updated(&self, chats: u64, names: u64, messages: u64);
+    fn confirm(&self, action: HistoryAction, resulting: i64) -> Result<bool>;
 }
 
 async fn verify(db: &mut SqliteConnection) -> Result<()> {
@@ -55,11 +49,12 @@ impl SqliteStorage {
         self.pool.close().await;
     }
 
-    pub async fn apply_history(
+    pub(crate) async fn apply_history(
         &self,
         source: &Path,
         passphrase: &Passphrase,
         action: HistoryAction,
+        review: &impl HistoryReview,
     ) -> Result<bool> {
         let mut uri = Url::from_file_path(source).map_err(|_| anyhow!("invalid incoming path"))?;
         uri.set_query(Some("mode=ro"));
@@ -84,12 +79,11 @@ impl SqliteStorage {
         )
         .fetch_one(&mut *tx)
         .await?;
-        println!("Local: {local} messages. Incoming: {incoming}. Local only: {only}.");
+        review.summary(local, incoming, only);
         recovery::snapshot(&mut tx).await?;
-        let prompt = match action {
+        match action {
             HistoryAction::Update => {
-                merge::update(&mut tx).await?;
-                "Update local history and keep one encrypted recovery point?"
+                merge::update(&mut tx, review).await?;
             }
             HistoryAction::Replace => {
                 raw_sql(
@@ -100,31 +94,27 @@ impl SqliteStorage {
                 )
                 .execute(&mut *tx)
                 .await?;
-                "Replace all local history? Local-only messages will be lost."
             }
         };
         verify(&mut tx).await?;
         let resulting: i64 = query_scalar("SELECT count(*) FROM main.messages")
             .fetch_one(&mut *tx)
             .await?;
-        println!("After import: {resulting} message rows.");
-        println!("This replaces any previous recovery point. Your phone is unaffected.");
-        let confirmed = Confirm::new()
-            .with_prompt(prompt)
-            .default(false)
-            .interact()?;
+        let confirmed = review.confirm(action, resulting)?;
         if confirmed {
             tx.commit().await?;
-            println!("History saved. To undo, run gurk --rollback.");
         } else {
             tx.rollback().await?;
-            println!("Cancelled. Local history unchanged.");
         }
         db.close().await?;
         Ok(confirmed)
     }
 
-    pub async fn rollback_history(path: &Path, passphrase: &Passphrase) -> Result<()> {
+    pub(crate) async fn rollback_history(
+        path: &Path,
+        passphrase: &Passphrase,
+        confirm: impl FnOnce() -> Result<bool>,
+    ) -> Result<bool> {
         let options = SqliteConnectOptions::new()
             .filename(path)
             .pragma("key", passphrase.sqlite_pragma_key().to_string());
@@ -132,19 +122,13 @@ impl SqliteStorage {
         let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
         recovery::restore(&mut tx).await?;
         verify(&mut tx).await?;
-        println!("All subsequent local changes will be lost. Your phone is not affected.");
-        if Confirm::new()
-            .with_prompt("Restore the previous local history?")
-            .default(false)
-            .interact()?
-        {
+        let confirmed = confirm()?;
+        if confirmed {
             tx.commit().await?;
-            println!("Previous history restored. Start gurk normally.");
         } else {
             tx.rollback().await?;
-            println!("Cancelled. Local history unchanged.");
         }
         db.close().await?;
-        Ok(())
+        Ok(confirmed)
     }
 }

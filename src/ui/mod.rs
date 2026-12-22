@@ -4,6 +4,7 @@
 
 mod coords;
 mod draw;
+pub mod history;
 mod name_resolver;
 
 pub use coords::coords_within_channels_view;
