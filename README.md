@@ -108,13 +108,23 @@ without upgrading an existing profile.
 
 ## Link a separate device with history (experimental)
 
-Quit Gurk. Choose a **new absolute directory** under a private, existing
-parent and run `gurk --link-history --data-dir "$HOME/gurk-history"`. Scan
-the QR from Signal's Linked Devices screen and choose to transfer messages.
-This uses another device slot. The new device name ends in `(history)`.
-Do not unlink your original device. Normal `gurk` still uses the original
-profile; reopen the new one with `gurk --data-dir "$HOME/gurk-history"`.
-The two profiles share configuration, not messages or sessions.
+Quit Gurk and run `gurk --link-history`. Scan the QR code from Signal’s Linked
+Devices screen and choose to transfer messages. This uses another device slot;
+the new device name ends in `(history)`. Do not unlink the original device.
+
+Use `gurk --history` to reopen that profile without starting another link.
+Plain `gurk` still uses the original profile. They share configuration, not
+messages or sessions. The default history profile lives in:
+
+- macOS: `~/Library/Application Support/gurk/history`
+- Linux: `$XDG_DATA_HOME/gurk/history` or `~/.local/share/gurk/history` if the
+  variable is unset, empty or relative.
+
+`--data-dir` or `GURK_DATA_DIR` overrides the history location. Use the same
+absolute path for both commands, for example `gurk --history --data-dir
+"$HOME/gurk-history"` for a profile linked there previously. No existing
+profile is moved. Linking refuses an existing directory; reopening requires
+both databases and a linked device.
 
 Presage syncs account data before Gurk starts waiting for the archive.
 This is a one-time import during linking, not a way to backfill an existing
@@ -191,6 +201,8 @@ inline images.
 ```
 -c, --config <PATH>     Path to config file
     --data-dir <PATH>   Path to data directory
+    --link-history      Link a new device in a separate history profile
+    --history           Reopen that profile
 ```
 
 ### Environment variables
@@ -200,7 +212,7 @@ inline images.
 | `GURK_CONFIG` | Path to config file (same as `--config`) |
 | `GURK_DATA_DIR` | Path to data directory (same as `--data-dir`) |
 | `XDG_CONFIG_HOME` | Base directory for config files (works on all platforms) |
-| `XDG_DATA_HOME` | Base directory for data files (works on all platforms) |
+| `XDG_DATA_HOME` | Base for regular profiles on all platforms and history profiles on Linux |
 
 ### Config file locations
 
@@ -213,7 +225,7 @@ If no config path is specified, `gurk` searches these locations in order:
 
 ### Data directory
 
-The data directory (for messages, Signal database, attachments) is determined by:
+For regular profiles, the data directory (messages, Signal database and attachments) is determined by:
 
 1. `--data-dir` CLI option or `GURK_DATA_DIR` env var
 2. `data_dir` setting in config file

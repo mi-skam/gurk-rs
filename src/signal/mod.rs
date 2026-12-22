@@ -30,13 +30,20 @@ pub type ProfileKeyBytes = [u8; PROFILE_KEY_LEN];
 pub type GroupMasterKeyBytes = [u8; GROUP_MASTER_KEY_LEN];
 pub type GroupIdentifierBytes = [u8; GROUP_IDENTIFIER_LEN];
 
-/// Links a new device if manager fails with `NotYetRegisteredError` or if `relink` is true.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum LinkMode {
+    Normal,
+    Relink,
+    NewHistory,
+    ExistingHistory,
+}
+
 pub async fn ensure_linked_device(
-    relink: bool,
+    mode: LinkMode,
     local_pool: LocalPool,
     config: &Config,
     passphrase: &Passphrase,
-    history: Option<&crate::storage::SqliteStorage>,
+    storage: &crate::storage::SqliteStorage,
 ) -> anyhow::Result<Box<dyn SignalManager + Send>> {
     let path = config.signal_db_path();
     info!(path =% path.display(), "opening signal storage");
@@ -50,25 +57,27 @@ pub async fn ensure_linked_device(
     .await
     .with_context(|| format!("failed to open signal storage at: {}", path.display()))?;
 
-    if !relink {
-        match presage::Manager::load_registered(store.clone()).await {
-            Ok(manager) => {
-                // done loading manager from store
-                Ok(Box::new(PresageManager::new(
+    match mode {
+        LinkMode::NewHistory => relink_device(local_pool, config, store, Some(storage)).await,
+        LinkMode::Relink => relink_device(local_pool, config, store, None).await,
+        LinkMode::Normal | LinkMode::ExistingHistory => {
+            match presage::Manager::load_registered(store.clone()).await {
+                Ok(manager) => Ok(Box::new(PresageManager::new(
                     manager,
                     config.data_dir.clone(),
                     local_pool,
-                )))
+                ))),
+                Err(presage::Error::NotYetRegisteredError) if mode == LinkMode::Normal => {
+                    relink_device(local_pool, config, store, None).await
+                }
+                Err(error) if mode == LinkMode::ExistingHistory => {
+                    Err(error).context("cannot reopen the linked history device")
+                }
+                Err(error) => Err(error).context(
+                    "error loading manager. Try again later or run with --relink to force relink",
+                ),
             }
-            Err(presage::Error::NotYetRegisteredError) => {
-                relink_device(local_pool, config, store, history).await
-            }
-            Err(error) => Err(error).context(
-                "error loading manager. Try again later or run with --relink to force relink",
-            ),
         }
-    } else {
-        relink_device(local_pool, config, store, history).await
     }
 }
 

@@ -19,7 +19,7 @@ use crossterm::{
     execute,
     terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
 };
-use gurk::signal::LocalPool;
+use gurk::signal::{LinkMode, LocalPool};
 use gurk::{app::App, config::Config};
 use gurk::{backoff::Backoff, passphrase::Passphrase};
 use gurk::{
@@ -55,9 +55,12 @@ struct Args {
     /// Relinks the device (helpful when device was unlinked)
     #[arg(long)]
     relink: bool,
-    /// Link a new device and request chat history in a NEW --data-dir
-    #[arg(long, requires = "data_dir", conflicts_with_all = ["relink", "verbosity"])]
+    /// Link a new device with history in a separate, new profile
+    #[arg(long, conflicts_with_all = ["history", "relink", "verbosity"])]
     link_history: bool,
+    /// Reopen the history profile without linking another device
+    #[arg(long, conflicts_with = "relink")]
+    history: bool,
     /// Refresh contacts from Signal storage now, even if recently requested
     #[arg(long)]
     sync_contacts: bool,
@@ -78,6 +81,8 @@ struct Args {
     config: Option<PathBuf>,
     /// Path to data directory (overrides config file's data_dir)
     ///
+    /// For --link-history and --history the default is gurk/history under
+    /// macOS Application Support or the Linux XDG data directory.
     /// Can also be set via GURK_DATA_DIR environment variable.
     #[arg(long, env = "GURK_DATA_DIR")]
     data_dir: Option<PathBuf>,
@@ -86,13 +91,39 @@ struct Args {
 fn main() -> anyhow::Result<()> {
     let mut args = Args::parse();
 
-    if args.link_history {
-        let dir = args.data_dir.as_ref().context("provide a new --data-dir")?;
+    let mode = if args.link_history || args.history {
+        let dir = match args.data_dir.take() {
+            Some(path) => path,
+            None => dirs::data_dir()
+                .context("cannot locate the platform data directory; use --data-dir")?
+                .join("gurk/history"),
+        };
         anyhow::ensure!(
-            !dir.try_exists()?,
-            "--link-history requires a new --data-dir; existing data is never replaced"
+            dir.is_absolute(),
+            "history --data-dir must be an absolute path"
         );
-    }
+        let mode = if args.link_history {
+            anyhow::ensure!(
+                !dir.try_exists()?,
+                "history directory already exists: {}. Reopen with --history or use a new --data-dir",
+                dir.display()
+            );
+            LinkMode::NewHistory
+        } else {
+            anyhow::ensure!(
+                Config::has_profile(&dir),
+                "no complete history profile at {}. Use --link-history to create a new profile",
+                dir.display()
+            );
+            LinkMode::ExistingHistory
+        };
+        args.data_dir = Some(dir);
+        mode
+    } else if args.relink {
+        LinkMode::Relink
+    } else {
+        LinkMode::Normal
+    };
     let _guard = if args.verbosity {
         let file_appender = tracing_appender::rolling::never("./", "gurk.log");
         let (non_blocking, guard) = tracing_appender::non_blocking(file_appender);
@@ -129,7 +160,10 @@ fn main() -> anyhow::Result<()> {
             )?;
             (config, passphrase)
         }
-        None => onboarding::run()?,
+        None if args.history => {
+            anyhow::bail!("history profile requires the original Gurk configuration")
+        }
+        None => onboarding::run(args.data_dir.as_deref())?,
     };
 
     // CLI --data-dir overrides config file and clears any hardcoded paths
@@ -144,13 +178,7 @@ fn main() -> anyhow::Result<()> {
         .worker_threads(2)
         .enable_all()
         .build()?;
-    runtime.block_on(run(
-        config,
-        passphrase,
-        args.relink,
-        args.sync_contacts,
-        args.link_history,
-    ))
+    runtime.block_on(run(config, passphrase, mode, args.sync_contacts))
 }
 
 async fn is_online() -> bool {
@@ -177,18 +205,31 @@ pub enum Event {
 async fn run(
     config: Config,
     passphrase: Passphrase,
-    relink: bool,
+    mode: LinkMode,
     sync_contacts: bool,
-    link_history: bool,
 ) -> anyhow::Result<()> {
-    if link_history {
-        use std::os::unix::fs::DirBuilderExt;
-        fs::DirBuilder::new()
-            .mode(0o700)
-            .create(&config.data_dir)
-            .context("cannot create new history directory")?;
-    } else {
-        fs::create_dir_all(&config.data_dir).context("could not create data dir")?;
+    match mode {
+        LinkMode::NewHistory => {
+            use std::os::unix::fs::DirBuilderExt;
+            let parent = config
+                .data_dir
+                .parent()
+                .context("history directory needs a parent")?;
+            fs::DirBuilder::new()
+                .mode(0o700)
+                .recursive(true)
+                .create(parent)
+                .context("cannot create history profile parent")?;
+            // Create the leaf exclusively even if another instance started during onboarding.
+            fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&config.data_dir)
+                .context("cannot create new history directory")?;
+        }
+        LinkMode::ExistingHistory => (),
+        LinkMode::Normal | LinkMode::Relink => {
+            fs::create_dir_all(&config.data_dir).context("could not create data dir")?
+        }
     }
     let local_pool = LocalPool::new();
 
@@ -208,14 +249,9 @@ async fn run(
             .await
             .with_context(|| format!("failed to open sqlite data storage at: {url}"))?
     };
-    let mut signal_manager = signal::ensure_linked_device(
-        relink,
-        local_pool.clone(),
-        &config,
-        &passphrase,
-        link_history.then_some(&storage),
-    )
-    .await?;
+    let mut signal_manager =
+        signal::ensure_linked_device(mode, local_pool.clone(), &config, &passphrase, &storage)
+            .await?;
     let mut storage: Box<dyn Storage> = Box::new(storage);
 
     sync_from_signal(&*signal_manager, &mut *storage).await;
@@ -224,7 +260,7 @@ async fn run(
     app.populate_names_cache().await;
 
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Event>(100);
-    let last_request = if sync_contacts || relink {
+    let last_request = if sync_contacts || mode == LinkMode::Relink {
         None
     } else {
         app.storage.metadata().contacts_sync_request_at
