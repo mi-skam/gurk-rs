@@ -1,5 +1,3 @@
-use std::collections::HashSet;
-
 use uuid::Uuid;
 
 use crate::event::Event;
@@ -321,15 +319,10 @@ impl App {
     }
 
     /// Merge saved contacts without replacing the selected channel or its message window.
-    pub async fn refresh_contacts(&mut self, saved: Option<Vec<Uuid>>) {
-        // Presage can save part of a failed batch without returning the saved IDs.
-        let saved = saved.map(HashSet::<_>::from_iter);
+    pub async fn refresh_contacts(&mut self) {
         for contact in self.signal_manager.contacts().await {
             let uuid = contact.uuid;
             let name = contact.name.trim();
-            if saved.as_ref().is_some_and(|ids| !ids.contains(&uuid)) {
-                continue;
-            }
             if !name.is_empty() {
                 self.cache_name_if_missing(uuid, name);
             }

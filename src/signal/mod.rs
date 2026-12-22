@@ -106,7 +106,7 @@ async fn relink_device(
     let (tx, rx) = oneshot::channel();
 
     let link_task = async move {
-        presage::Manager::link_before_group_sync(
+        presage::Manager::link_secondary_device(
             store,
             SignalServers::Production,
             device_name.clone(),
@@ -125,7 +125,6 @@ async fn relink_device(
     if let Some(storage) = history {
         crate::history::receive(&manager, storage).await?;
     }
-    manager.sync_linked_groups().await;
 
     Ok(Box::new(PresageManager::new(
         manager,

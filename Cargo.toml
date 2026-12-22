@@ -37,12 +37,12 @@ debug = true
 dev = ["prost", "base64", "serde_json", "libsignal-message-backup/json"]
 
 [dependencies]
-libsignal-message-backup = { git = "https://github.com/signalapp/libsignal", tag = "v0.106.2", features = ["test-util"] }
-libsignal-account-keys = { git = "https://github.com/signalapp/libsignal", tag = "v0.106.2" }
+libsignal-message-backup = { git = "https://github.com/signalapp/libsignal", tag = "v0.108.2", features = ["test-util"] }
+libsignal-account-keys = { git = "https://github.com/signalapp/libsignal", tag = "v0.108.2" }
 protobuf = "3.7.2"
 futures = "0.3"
-presage = { git = "https://github.com/mi-skam/presage", rev = "6eacf235fc0b5d00061eb5a0b0257c700104c4a0", default-features = false, features = ["cdsi"] }
-presage-store-sqlite = { git = "https://github.com/mi-skam/presage", rev = "6eacf235fc0b5d00061eb5a0b0257c700104c4a0", default-features = false }
+presage = { git = "https://github.com/whisperfish/presage", rev = "a57806911e7af713f09219bc42d1d26c07573557", default-features = false, features = ["cdsi"] }
+presage-store-sqlite = { git = "https://github.com/whisperfish/presage", rev = "a57806911e7af713f09219bc42d1d26c07573557", default-features = false }
 
 # dev feature dependenciestoml
 prost = { version = "0.14.4", optional = true }
@@ -136,7 +136,7 @@ name = "app"
 harness = false
 required-features = ["dev"]
 
-# [patch."https://github.com/mi-skam/presage"]
+# [patch."https://github.com/whisperfish/presage"]
 # presage = { path = "../presage/presage" }
 # presage-store-sqlite = { path = "../presage/presage-store-sqlite" }
 #

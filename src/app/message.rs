@@ -552,13 +552,6 @@ impl App {
                     self.notify_about_message(&from, body.as_deref(), attachment_pointers.len());
                 }
 
-                // Send "Delivered" receipt
-                self.add_receipt_event(ReceiptEvent::new(
-                    sender.raw_uuid(),
-                    timestamp,
-                    Receipt::Delivered,
-                ));
-
                 let quote = quote.and_then(Message::from_quote).map(Box::new);
                 let body_ranges = body_ranges.into_iter().filter_map(BodyRange::from_proto);
                 let link_previews = preview.iter().map(LinkPreview::from_proto).collect();
@@ -577,6 +570,12 @@ impl App {
                 (channel_id, message, attachment_pointers)
             }
             (metadata, ContentBody::SynchronizeMessage(sync_message)) => {
+                if let Some(SyncContent::FetchLatest(latest)) = &sync_message.content
+                    && latest.r#type()
+                        == presage::proto::sync_message::fetch_latest::Type::StorageManifest
+                {
+                    self.refresh_contacts().await;
+                }
                 return self.handle_sync_message(metadata, sync_message);
             }
             (

@@ -37,7 +37,6 @@ use tokio::{runtime, select};
 use tokio_stream::StreamExt;
 use tracing::{debug, error, info, warn};
 use url::Url;
-use uuid::Uuid;
 
 const CONTACT_SYNC_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 const CONTACT_SYNC_RETRY: Duration = Duration::from_secs(15 * 60);
@@ -59,7 +58,7 @@ struct Args {
     /// Link a new device and request chat history in a NEW --data-dir
     #[arg(long, requires = "data_dir", conflicts_with_all = ["relink", "verbosity"])]
     link_history: bool,
-    /// Request contacts from the primary device now, even if recently requested
+    /// Refresh contacts from Signal storage now, even if recently requested
     #[arg(long)]
     sync_contacts: bool,
     /// Passphrase to use for encrypting the database
@@ -98,7 +97,10 @@ fn main() -> anyhow::Result<()> {
         let file_appender = tracing_appender::rolling::never("./", "gurk.log");
         let (non_blocking, guard) = tracing_appender::non_blocking(file_appender);
         tracing_subscriber::fmt::fmt()
-            .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+            .with_env_filter(
+                tracing_subscriber::EnvFilter::from_default_env()
+                    .add_directive("presage::manager::linking=off".parse()?),
+            )
             .with_writer(non_blocking)
             .with_ansi(false)
             .init();
@@ -167,8 +169,7 @@ pub enum Event {
     Message(Box<Content>),
     Resize { cols: u16, rows: u16 },
     Quit(Option<anyhow::Error>),
-    ContactsRequested(DateTime<Utc>),
-    ContactsReceived(Option<Vec<Uuid>>),
+    ContactsSynced(DateTime<Utc>),
     Tick,
     AppEvent(gurk::event::Event),
 }
@@ -263,13 +264,11 @@ async fn run(
 
             // Keep polling the same receive stream while the request is in flight.
             let mut request = None;
-            let mut retry_pending = false;
             loop {
                 let event = select! {
                     _ = tokio::time::sleep_until(next_request), if request.is_none() => {
                         // Retain the cooldown even if the connection drops mid-request.
                         next_request = tokio::time::Instant::now() + CONTACT_SYNC_RETRY;
-                        retry_pending = false;
                         let mut manager = signal_manager.clone_boxed();
                         request = Some(Box::pin(async move {
                             tokio::time::timeout(Duration::from_secs(60), manager.request_contacts())
@@ -279,13 +278,12 @@ async fn run(
                     }
                     result = async { request.as_mut().unwrap().await }, if request.is_some() => {
                         request = None;
-                        if let Err(error) = result {
-                            warn!(%error, "failed to request contacts");
+                        if result.is_err() {
+                            warn!("failed to refresh contacts, scheduling retry");
                             continue;
                         }
-                        if retry_pending { continue; }
                         next_request = tokio::time::Instant::now() + CONTACT_SYNC_INTERVAL;
-                        Event::ContactsRequested(Utc::now())
+                        Event::ContactsSynced(Utc::now())
                     }
                     received = messages.next() => {
                         let Some(received) = received else { break };
@@ -293,16 +291,6 @@ async fn run(
                             Received::Content(content) => {
                                 backoff.reset();
                                 Event::Message(content)
-                            }
-                            Received::Contacts { saved, .. } => {
-                                if saved.is_some() {
-                                    backoff.reset();
-                                } else {
-                                    retry_pending = true;
-                                    warn!("failed to save all contacts, scheduling retry");
-                                    next_request = tokio::time::Instant::now() + CONTACT_SYNC_RETRY;
-                                }
-                                Event::ContactsReceived(saved)
                             }
                             Received::QueueEmpty => continue,
                             Received::DecryptionError(service_id) => {
@@ -512,19 +500,12 @@ async fn run(
                 };
                 break;
             }
-            Some(Event::ContactsReceived(saved)) => {
-                if saved.is_none() {
-                    let mut metadata = app.storage.metadata();
-                    metadata.contacts_sync_request_at = None;
-                    app.storage.store_metadata(&metadata);
-                }
-                app.refresh_contacts(saved).await;
-            }
-            Some(Event::ContactsRequested(at)) => {
+            Some(Event::ContactsSynced(at)) => {
+                app.refresh_contacts().await;
                 let mut metadata = app.storage.metadata();
                 metadata.contacts_sync_request_at.replace(at);
                 app.storage.store_metadata(&metadata);
-                info!(%at, "requested contacts");
+                info!(%at, "refreshed contacts");
             }
             Some(Event::AppEvent(event)) => {
                 if let Err(error) = app.handle_event(event) {

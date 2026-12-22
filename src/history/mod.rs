@@ -3,7 +3,7 @@ mod mapping;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
-use futures::io::AsyncRead;
+use futures::io::{AsyncRead, AsyncReadExt};
 use libsignal_account_keys::BackupKey;
 use libsignal_message_backup::{
     backup::{CompletedBackup, PartialBackup, Purpose, ValidateOnly},
@@ -12,7 +12,12 @@ use libsignal_message_backup::{
     parse::VarintDelimitedReader,
     proto::backup::{BackupInfo, Frame},
 };
+use presage::libsignal_service::{
+    prelude::{AttachmentIdentifier, ServiceError},
+    push_service::PushService,
+};
 use presage::manager::{Registered, TransferArchive};
+use presage::proto::AttachmentPointer;
 use presage_store_sqlite::SqliteStore;
 use protobuf::Message as _;
 use tokio::io::AsyncWriteExt;
@@ -63,46 +68,85 @@ pub(crate) async fn receive(manager: &Manager, storage: &SqliteStorage) -> Resul
     Ok(())
 }
 
+fn transient(error: &ServiceError) -> bool {
+    match error {
+        ServiceError::Http(e) => {
+            e.is_timeout()
+                || e.is_connect()
+                || e.is_body()
+                || e.is_request()
+                || e.status().is_some_and(|s| s.is_server_error())
+        }
+        ServiceError::UnhandledResponseCode { status, .. } => status.is_server_error(),
+        ServiceError::Timeout { .. } | ServiceError::IO(_) => true,
+        _ => false,
+    }
+}
+
 async fn download(manager: &Manager) -> Result<Option<tempfile::NamedTempFile>> {
     let mut retries = 0;
-    loop {
-        let mut response = match manager
-            .transfer_archive(Duration::from_secs(30))
-            .await
-            .map_err(|_| anyhow::anyhow!("history transfer request failed"))?
-        {
-            None => {
-                tokio::time::sleep(Duration::from_secs(1)).await;
-                continue;
+    let pointer = loop {
+        match manager.transfer_archive(Duration::from_secs(30)).await {
+            Ok(None) => tokio::time::sleep(Duration::from_secs(1)).await,
+            Err(presage::Error::ServiceError(e)) if transient(&e) => backoff(&mut retries).await?,
+            Err(_) => bail!("history transfer request failed"),
+            Ok(Some(TransferArchive::ContinueWithoutUpload)) => return Ok(None),
+            Ok(Some(TransferArchive::RelinkRequested)) => bail!(
+                "phone requested a new link; start again with --link-history and a new directory"
+            ),
+            Ok(Some(TransferArchive::Uploaded { cdn, key })) => {
+                ensure!(
+                    (1..=64).contains(&key.len())
+                        && key
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')),
+                    "invalid history archive location"
+                );
+                break AttachmentPointer {
+                    cdn_number: Some(cdn),
+                    attachment_identifier: Some(AttachmentIdentifier::CdnKey(key)),
+                    ..Default::default()
+                };
             }
-            Some(TransferArchive::Retry) => {
+        }
+    };
+    // The CDN only needs the archive location, never the linked device's credentials.
+    let mut cdn = PushService::new(
+        manager.registration_data().signal_servers,
+        None,
+        concat!("gurk/", env!("CARGO_PKG_VERSION")),
+    );
+    let mut buffer = vec![0; 64 * 1024];
+    loop {
+        let mut download = match cdn.get_attachment(&pointer).await {
+            Ok(download) => download,
+            Err(e) if transient(&e) => {
                 backoff(&mut retries).await?;
                 continue;
             }
-            Some(TransferArchive::ContinueWithoutUpload) => return Ok(None),
-            Some(TransferArchive::RelinkRequested) => bail!(
-                "phone requested a new link; start again with --link-history and a new directory"
-            ),
-            Some(TransferArchive::Uploaded(response)) => response,
+            Err(_) => bail!("history download failed"),
         };
-        // Only encrypted bytes touch temporary storage. The reader needs two passes.
+        ensure!(
+            download.content_length.is_none_or(|n| n <= MAX_ARCHIVE),
+            "history archive exceeds 512 MiB"
+        );
         let archive = tempfile::NamedTempFile::new()?;
         let mut file = tokio::fs::File::from_std(archive.reopen()?);
         let mut size = 0;
         loop {
-            match response.chunk().await {
-                Ok(Some(chunk)) => {
-                    size += chunk.len() as u64;
-                    ensure!(size <= MAX_ARCHIVE, "history archive exceeds 512 MiB");
-                    file.write_all(&chunk).await?;
-                }
-                Ok(None) => {
+            match download.stream.read(&mut buffer).await {
+                Ok(0) if download.content_length.is_none_or(|n| n == size) => {
                     file.flush().await?;
                     return Ok(Some(archive));
                 }
-                Err(_) => {
+                Ok(0) | Err(_) => {
                     backoff(&mut retries).await?;
                     break;
+                }
+                Ok(n) => {
+                    size += n as u64;
+                    ensure!(size <= MAX_ARCHIVE, "history archive exceeds 512 MiB");
+                    file.write_all(&buffer[..n]).await?;
                 }
             }
         }
