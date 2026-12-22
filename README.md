@@ -84,67 +84,51 @@ libraries that are not available on crates.io.
 
 ## Finding people
 
-Press **Ctrl-P** to search recent chats and synced contacts by name. Contacts
-without messages are marked `[contact]`. Select one and press **Enter** to
-open the conversation. To look up someone by exact Signal username instead,
-enter `@name.42` (including their digits) and press **Enter**.
+Press **Ctrl-P** to search chats and contacts. `[contact]` marks people you
+haven't messaged in Gurk. Enter an exact Signal username (`@name.42`) or an
+international number (`+12025550123`, no spaces) and press **Enter** to look
+it up. **Esc** cancels. Opening a chat doesn't send a message. If a number
+isn't discoverable, try the username instead.
 
-For a phone lookup, enter one international number beginning with `+` and the
-country code, using digits only after `+` (for example `+12025550123`). Press
-**Enter** to request a lookup from Signal. Typing alone does not run a lookup.
-**Esc** closes the picker and ignores late replies. Opening a chat does not
-send a message. “No discoverable match” can reflect the recipient’s privacy
-settings; ask for their Signal username instead.
+Gurk refreshes contacts daily while connected and on storage updates from
+another device. Run `gurk --sync-contacts` to refresh on startup.
 
-Gurk refreshes contacts from Signal’s storage service daily while connected
-and when another device announces a storage update. `gurk --sync-contacts`
-forces a refresh on startup without relinking. Contact refresh does not
-import message history. Presage also syncs account settings and groups.
+## Message history (experimental)
 
-This build pins [Presage #447](https://github.com/whisperfish/presage/pull/447)
-by commit. Presage migrates its local `signal.sqlite` on first open. Older
-versions may not reopen a migrated profile; use a fresh directory to try it
-without upgrading an existing profile.
+When linking for the first time, choose whether to transfer history. To
+transfer, also select **Transfer Message History** on your phone after
+scanning the QR code. Start with `gurk` next time. Upgrading doesn't import
+history.
 
-## Transfer message history (experimental)
+To import later, quit Gurk and run `gurk --link-history`:
 
-Start with `gurk`. When linking for the first time, choose whether to transfer
-history. If you opt in, also select Transfer Message History on the phone
-after scanning the QR code. Declining starts with empty history. Either way,
-use plain `gurk` next time. Existing installations never import automatically.
+- **Update** keeps local-only messages and adds missing ones. Resolve conflicts
+  in bulk or individually. Gurk skips timed messages and conflicting senders
+  at the same timestamp. Local deletion markers are preserved.
+- **Replace** overwrites local history with supported records from your phone.
+  Local-only messages and attachment references are lost. Downloaded files remain.
 
-To transfer again, quit Gurk and run `gurk --link-history`:
+This needs a free device slot. Gurk checks that the temporary link belongs to
+your account and tries to unlink it before confirmation. If interrupted,
+remove only the device marked `(temporary transfer)` on your phone.
 
-- **Update** keeps local-only messages and adds missing ones. Resolve differing
-  versions by keeping local, taking incoming, or reviewing them individually
-  in your terminal. Deleted local messages stay deleted. Unsafe timestamp
-  collisions (different authors) and timed messages are skipped.
-- **Replace** discards your active local chat history in favor of the supported
-  records on the phone, including losing local-only messages and attachment
-  references. It does not delete downloaded files or affect the phone.
+Confirming saves changes and replaces the single recovery point in the
+encrypted database. Cancelling leaves both untouched. Allow space for the staged
+import, recovery data and transaction log.
 
-The transfer needs a free linked-device slot. Gurk links a temporary device,
-checks that both accounts match, and attempts to unlink the temporary device
-before the final confirmation. If interrupted, check Linked Devices and remove
-only the device marked `(temporary transfer)`. The original link stays in use.
+`gurk --rollback` restores the previous history offline after confirmation.
+**Later local changes are lost.** Expired messages stay expired. Neither command
+changes your phone history, existing Signal registration or downloaded files.
+Use the same data directory for all commands.
 
-Gurk checks the result before asking for confirmation. Both the changes and
-one recovery point are saved together inside the encrypted message database.
-Cancelling or failing before commit keeps the previous history and recovery
-point. Allow space for the staged import, recovery data and transaction log.
+Gurk imports text, captions, latest edits, reactions, deletion markers and
+available quote references in supported chats. It skips media, disappearing
+and view-once messages, prior edits, read states and unsupported identities.
+Limits: 512 MiB encrypted, 2 GiB expanded, 8 MiB per frame.
 
-`gurk --rollback` asks before restoring the previous dataset offline. Any
-subsequent local changes, including new messages, are lost. Expired messages
-are never restored. This does not rewind Signal sessions, contacts on the
-phone or files on disk. A successful new Update or Replace supersedes the
-recovery point. Use the same data directory for all commands.
-
-The importer handles text and captions, current edit bodies, reactions,
-remote deletion markers and available quote references in supported direct,
-self and group chats. It skips disappearing and view-once messages, media
-files, prior edits and unsupported identities. It does not import read states.
-The encrypted download is limited to 512 MiB, expanded records to 2 GiB and
-individual frames to 8 MiB. Validation and writes are all-or-nothing.
+This build pins [Presage #447](https://github.com/whisperfish/presage/pull/447).
+Older versions may not open `signal.sqlite` after migration. To try it without
+upgrading the existing database, use a fresh `--data-dir`.
 
 ## Chat
 
@@ -207,8 +191,9 @@ inline images.
 ```
 -c, --config <PATH>     Path to config file
     --data-dir <PATH>   Path to data directory
-    --link-history      Transfer history; Update or Replace existing messages
-    --rollback          Restore the previous local history and exit
+    --sync-contacts     Force a contact refresh on startup
+    --link-history      Update or replace local history from your phone
+    --rollback          Restore previous history and discard later local changes
 ```
 
 ### Environment variables
