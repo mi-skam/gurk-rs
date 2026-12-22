@@ -106,37 +106,43 @@ by commit. Presage migrates its local `signal.sqlite` on first open. Older
 versions may not reopen a migrated profile; use a fresh directory to try it
 without upgrading an existing profile.
 
-## Link a separate device with history (experimental)
+## Transfer message history (experimental)
 
-Quit Gurk and run `gurk --link-history`. Scan the QR code from Signal’s Linked
-Devices screen and choose to transfer messages. This uses another device slot;
-the new device name ends in `(history)`. Do not unlink the original device.
+Start with `gurk`. When linking for the first time, choose whether to transfer
+history. If you opt in, also select Transfer Message History on the phone
+after scanning the QR code. Declining starts with empty history. Either way,
+use plain `gurk` next time. Existing installations never import automatically.
 
-Use `gurk --history` to reopen that profile without starting another link.
-Plain `gurk` still uses the original profile. They share configuration, not
-messages or sessions. The default history profile lives in:
+To transfer again, quit Gurk and run `gurk --link-history`:
 
-- macOS: `~/Library/Application Support/gurk/history`
-- Linux: `$XDG_DATA_HOME/gurk/history` or `~/.local/share/gurk/history` if the
-  variable is unset, empty or relative.
+- **Update** keeps local-only messages and adds missing ones. Resolve differing
+  versions by keeping local, taking incoming, or reviewing them individually
+  in your terminal. Deleted local messages stay deleted. Unsafe timestamp
+  collisions (different authors) and timed messages are skipped.
+- **Replace** discards your active local chat history in favor of the supported
+  records on the phone, including losing local-only messages and attachment
+  references. It does not delete downloaded files or affect the phone.
 
-`--data-dir` or `GURK_DATA_DIR` overrides the history location. Use the same
-absolute path for both commands, for example `gurk --history --data-dir
-"$HOME/gurk-history"` for a profile linked there previously. No existing
-profile is moved. Linking refuses an existing directory; reopening requires
-both databases and a linked device.
+The transfer needs a free linked-device slot. Gurk links a temporary device,
+checks that both accounts match, and attempts to unlink the temporary device
+before the final confirmation. If interrupted, check Linked Devices and remove
+only the device marked `(temporary transfer)`. The original link stays in use.
 
-Presage syncs account data before Gurk starts waiting for the archive.
-This is a one-time import during linking, not a way to backfill an existing
-profile. Do not combine with `--relink` or verbose logging. If the phone skips
-transfer, the device can still link without history. A transfer failure may
-leave a linked device; check Linked Devices before trying a new directory.
-Unlink only the extra device if you abandon the trial.
+Gurk checks the result before asking for confirmation. Both the changes and
+one recovery point are saved together inside the encrypted message database.
+Cancelling or failing before commit keeps the previous history and recovery
+point. Allow space for the staged import, recovery data and transaction log.
 
-The importer handles text and captions, current edit bodies, reactions and
-available quote references in supported direct, self and group chats. It
-skips disappearing, view-once and deleted messages, media files, prior edits,
-unsupported identities and other item types. It does not import read states.
+`gurk --rollback` asks before restoring the previous dataset offline. Any
+subsequent local changes, including new messages, are lost. Expired messages
+are never restored. This does not rewind Signal sessions, contacts on the
+phone or files on disk. A successful new Update or Replace supersedes the
+recovery point. Use the same data directory for all commands.
+
+The importer handles text and captions, current edit bodies, reactions,
+remote deletion markers and available quote references in supported direct,
+self and group chats. It skips disappearing and view-once messages, media
+files, prior edits and unsupported identities. It does not import read states.
 The encrypted download is limited to 512 MiB, expanded records to 2 GiB and
 individual frames to 8 MiB. Validation and writes are all-or-nothing.
 
@@ -201,8 +207,8 @@ inline images.
 ```
 -c, --config <PATH>     Path to config file
     --data-dir <PATH>   Path to data directory
-    --link-history      Link a new device in a separate history profile
-    --history           Reopen that profile
+    --link-history      Transfer history; Update or Replace existing messages
+    --rollback          Restore the previous local history and exit
 ```
 
 ### Environment variables
@@ -212,7 +218,7 @@ inline images.
 | `GURK_CONFIG` | Path to config file (same as `--config`) |
 | `GURK_DATA_DIR` | Path to data directory (same as `--data-dir`) |
 | `XDG_CONFIG_HOME` | Base directory for config files (works on all platforms) |
-| `XDG_DATA_HOME` | Base for regular profiles on all platforms and history profiles on Linux |
+| `XDG_DATA_HOME` | Base directory for data on all platforms |
 
 ### Config file locations
 
@@ -225,7 +231,7 @@ If no config path is specified, `gurk` searches these locations in order:
 
 ### Data directory
 
-For regular profiles, the data directory (messages, Signal database and attachments) is determined by:
+The data directory (messages, Signal database and attachments) is determined by:
 
 1. `--data-dir` CLI option or `GURK_DATA_DIR` env var
 2. `data_dir` setting in config file

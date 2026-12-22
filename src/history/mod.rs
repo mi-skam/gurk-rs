@@ -30,11 +30,11 @@ type Manager = presage::Manager<SqliteStore, Registered>;
 const MAX_ARCHIVE: u64 = 512 * 1024 * 1024;
 const MAX_FRAME: usize = 8 * 1024 * 1024;
 
-pub(crate) async fn receive(manager: &Manager, storage: &SqliteStorage) -> Result<()> {
+pub(crate) async fn receive(manager: &Manager, storage: &SqliteStorage) -> Result<bool> {
     let registration = manager.registration_data();
     let Some(key) = registration.ephemeral_backup_key() else {
         println!("Phone linked without a history transfer. No messages imported.");
-        return Ok(());
+        return Ok(false);
     };
     let key: BackupKey = BackupKey(key);
     let id = key.derive_backup_id(&registration.service_ids.aci());
@@ -45,7 +45,7 @@ pub(crate) async fn receive(manager: &Manager, storage: &SqliteStorage) -> Resul
         .context("history download timed out")??
     else {
         println!("Phone continued without uploading history.");
-        return Ok(());
+        return Ok(false);
     };
     println!("Checking and importing history…");
     let frames = FramesReader::new(
@@ -65,7 +65,7 @@ pub(crate) async fn receive(manager: &Manager, storage: &SqliteStorage) -> Resul
         "History: {} conversations, {} messages, {} skipped items.",
         stats.channels, stats.messages, stats.skipped
     );
-    Ok(())
+    Ok(true)
 }
 
 fn transient(error: &ServiceError) -> bool {
@@ -91,9 +91,9 @@ async fn download(manager: &Manager) -> Result<Option<tempfile::NamedTempFile>> 
             Err(presage::Error::ServiceError(e)) if transient(&e) => backoff(&mut retries).await?,
             Err(_) => bail!("history transfer request failed"),
             Ok(Some(TransferArchive::ContinueWithoutUpload)) => return Ok(None),
-            Ok(Some(TransferArchive::RelinkRequested)) => bail!(
-                "phone requested a new link; start again with --link-history and a new directory"
-            ),
+            Ok(Some(TransferArchive::RelinkRequested)) => {
+                bail!("phone requested a new link; start again with --link-history")
+            }
             Ok(Some(TransferArchive::Uploaded { cdn, key })) => {
                 ensure!(
                     (1..=64).contains(&key.len())

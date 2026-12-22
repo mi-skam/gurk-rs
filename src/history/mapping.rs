@@ -118,6 +118,11 @@ impl Mapper {
             _ => return None,
         }
         // Never descend into revisions, including those of deleted messages.
+        if matches!(item.item, Some(Item::RemoteDeletedMessage(_))) {
+            let mut tombstone = Message::new(author, None, [], item.dateSent, vec![]);
+            tombstone.deleted = true;
+            return Some(Record::Message(chat, tombstone));
+        }
         let Item::StandardMessage(standard) = item.item? else {
             return None;
         };

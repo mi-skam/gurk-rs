@@ -55,12 +55,12 @@ struct Args {
     /// Relinks the device (helpful when device was unlinked)
     #[arg(long)]
     relink: bool,
-    /// Link a new device with history in a separate, new profile
-    #[arg(long, conflicts_with_all = ["history", "relink", "verbosity"])]
+    /// Transfer history from the phone; Update or Replace existing messages
+    #[arg(long, conflicts_with_all = ["rollback", "relink", "verbosity"])]
     link_history: bool,
-    /// Reopen the history profile without linking another device
-    #[arg(long, conflicts_with = "relink")]
-    history: bool,
+    /// Restore the previous local message dataset and exit (discard subsequent changes)
+    #[arg(long, conflicts_with_all = ["relink", "verbosity", "sync_contacts"])]
+    rollback: bool,
     /// Refresh contacts from Signal storage now, even if recently requested
     #[arg(long)]
     sync_contacts: bool,
@@ -81,8 +81,6 @@ struct Args {
     config: Option<PathBuf>,
     /// Path to data directory (overrides config file's data_dir)
     ///
-    /// For --link-history and --history the default is gurk/history under
-    /// macOS Application Support or the Linux XDG data directory.
     /// Can also be set via GURK_DATA_DIR environment variable.
     #[arg(long, env = "GURK_DATA_DIR")]
     data_dir: Option<PathBuf>,
@@ -91,34 +89,8 @@ struct Args {
 fn main() -> anyhow::Result<()> {
     let mut args = Args::parse();
 
-    let mode = if args.link_history || args.history {
-        let dir = match args.data_dir.take() {
-            Some(path) => path,
-            None => dirs::data_dir()
-                .context("cannot locate the platform data directory; use --data-dir")?
-                .join("gurk/history"),
-        };
-        anyhow::ensure!(
-            dir.is_absolute(),
-            "history --data-dir must be an absolute path"
-        );
-        let mode = if args.link_history {
-            anyhow::ensure!(
-                !dir.try_exists()?,
-                "history directory already exists: {}. Reopen with --history or use a new --data-dir",
-                dir.display()
-            );
-            LinkMode::NewHistory
-        } else {
-            anyhow::ensure!(
-                Config::has_profile(&dir),
-                "no complete history profile at {}. Use --link-history to create a new profile",
-                dir.display()
-            );
-            LinkMode::ExistingHistory
-        };
-        args.data_dir = Some(dir);
-        mode
+    let mode = if args.link_history {
+        LinkMode::History
     } else if args.relink {
         LinkMode::Relink
     } else {
@@ -160,8 +132,8 @@ fn main() -> anyhow::Result<()> {
             )?;
             (config, passphrase)
         }
-        None if args.history => {
-            anyhow::bail!("history profile requires the original Gurk configuration")
+        None if args.rollback => {
+            anyhow::bail!("no installed configuration to roll back")
         }
         None => onboarding::run(args.data_dir.as_deref())?,
     };
@@ -173,11 +145,37 @@ fn main() -> anyhow::Result<()> {
         config.sqlite = None;
     }
 
+    anyhow::ensure!(
+        config.sqlite.is_none() || !(args.link_history || args.rollback),
+        "history operations require data_dir, not the deprecated sqlite URL"
+    );
+    if args.rollback {
+        anyhow::ensure!(
+            config.gurk_db_path().is_file(),
+            "rollback requires an existing gurk.sqlite in the data directory"
+        );
+    } else {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .recursive(true)
+            .create(&config.data_dir)
+            .context("cannot create Gurk data directory")?;
+    }
+    let lock = fs::File::open(&config.data_dir)?;
+    lock.try_lock()
+        .context("close the other Gurk instance before continuing")?;
     let runtime = runtime::Builder::new_multi_thread()
         .thread_stack_size(8 * 1024 * 1024)
         .worker_threads(2)
         .enable_all()
         .build()?;
+    if args.rollback {
+        return runtime.block_on(SqliteStorage::rollback_history(
+            &config.gurk_db_path(),
+            &passphrase,
+        ));
+    }
     runtime.block_on(run(config, passphrase, mode, args.sync_contacts))
 }
 
@@ -208,29 +206,6 @@ async fn run(
     mode: LinkMode,
     sync_contacts: bool,
 ) -> anyhow::Result<()> {
-    match mode {
-        LinkMode::NewHistory => {
-            use std::os::unix::fs::DirBuilderExt;
-            let parent = config
-                .data_dir
-                .parent()
-                .context("history directory needs a parent")?;
-            fs::DirBuilder::new()
-                .mode(0o700)
-                .recursive(true)
-                .create(parent)
-                .context("cannot create history profile parent")?;
-            // Create the leaf exclusively even if another instance started during onboarding.
-            fs::DirBuilder::new()
-                .mode(0o700)
-                .create(&config.data_dir)
-                .context("cannot create new history directory")?;
-        }
-        LinkMode::ExistingHistory => (),
-        LinkMode::Normal | LinkMode::Relink => {
-            fs::create_dir_all(&config.data_dir).context("could not create data dir")?
-        }
-    }
     let local_pool = LocalPool::new();
 
     let storage = {
