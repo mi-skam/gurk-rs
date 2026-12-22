@@ -24,7 +24,7 @@ use super::util::ResultExt as _;
 const METADATA_ID: i64 = 0;
 
 pub struct SqliteStorage {
-    pool: SqlitePool,
+    pub(super) pool: SqlitePool,
 }
 
 impl SqliteStorage {
@@ -71,6 +71,11 @@ impl SqliteStorage {
 
         let pool = SqlitePool::connect_with(opts.clone()).await?;
         sqlx::migrate!().run(&pool).await?;
+        super::recovery::purge_expired(
+            &mut *pool.acquire().await?,
+            crate::util::utc_now_timestamp_msec() as i64,
+        )
+        .await?;
 
         Ok(Self { pool })
     }

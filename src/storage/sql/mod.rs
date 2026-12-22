@@ -1,3 +1,7 @@
+mod merge;
+mod recovery;
+mod transfer;
+pub use transfer::HistoryAction;
 mod encoding;
 mod encrypt;
 mod storage;

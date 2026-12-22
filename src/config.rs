@@ -358,10 +358,6 @@ impl Config {
         Ok(())
     }
 
-    pub fn has_profile(dir: &Path) -> bool {
-        dir.join(GURK_DB_NAME).is_file() && dir.join(SIGNAL_DB_NAME).is_file()
-    }
-
     pub fn gurk_db_path(&self) -> PathBuf {
         self.data_dir.join(GURK_DB_NAME)
     }
