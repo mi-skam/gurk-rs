@@ -177,6 +177,7 @@ impl App {
         if old_channel == new_channel {
             return;
         }
+        self.reset_editing();
         // Save current input as old channel's draft
         if let Some(old_id) = old_channel {
             let old_input = std::mem::take(&mut self.input);

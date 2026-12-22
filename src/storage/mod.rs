@@ -53,6 +53,9 @@ pub trait Storage {
 
     fn messages_count_after(&self, channel_id: ChannelId, arrived_at: u64) -> usize;
 
+    /// Messages with an unstarted timer, even if the chat timer has since changed.
+    fn pending_timers(&self, channel_id: ChannelId) -> Vec<(u64, u32)>;
+
     fn remove_expired(&self, now_ms: u64) -> Vec<MessageId>;
 
     fn next_expiring_at(&self) -> Option<u64>;
@@ -106,6 +109,8 @@ pub trait Storage {
             channel_id,
             &Message {
                 edit: Some(original.arrived_at),
+                expire_timer: original.expire_timer,
+                expires_at: original.expires_at,
                 ..message
             },
         )

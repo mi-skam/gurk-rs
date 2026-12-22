@@ -74,13 +74,34 @@ impl SqliteStorage {
 
         let pool = SqlitePool::connect_with(opts.clone()).await?;
         sqlx::migrate!().run(&pool).await?;
-        super::recovery::purge_expired(
-            &mut *pool.acquire().await?,
-            crate::util::utc_now_timestamp_msec() as i64,
-        )
-        .await?;
+        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+        Self::purge_expired(&mut tx, crate::util::utc_now_timestamp_msec() as i64).await?;
+        tx.commit().await?;
 
         Ok(Self { pool })
+    }
+
+    pub(super) async fn purge_expired(
+        db: &mut sqlx::SqliteConnection,
+        now_ms: i64,
+    ) -> sqlx::Result<Vec<MessageId>> {
+        super::recovery::purge_expired(db, now_ms).await?;
+        let removed = query_as::<_, (ChannelId, i64)>(
+            "WITH expired AS MATERIALIZED (
+                 SELECT channel_id, arrived_at FROM messages WHERE expires_at <= ?1
+             )
+             DELETE FROM messages
+             WHERE (channel_id, arrived_at) IN expired
+                OR (edit IS NOT NULL AND (channel_id, edit) IN expired)
+             RETURNING channel_id, arrived_at",
+        )
+        .bind(now_ms)
+        .fetch_all(db)
+        .await?;
+        Ok(removed
+            .into_iter()
+            .map(|(channel, at)| MessageId::new(channel, at as u64))
+            .collect())
     }
 
     #[cfg(any(test, feature = "dev"))]
@@ -752,38 +773,57 @@ impl Storage for SqliteStorage {
         .unwrap_or_default()
     }
 
-    fn remove_expired(&self, now_ms: u64) -> Vec<MessageId> {
-        let now_ms = i64::try_from(now_ms).expect("u64 overflow");
+    fn pending_timers(&self, channel_id: ChannelId) -> Vec<(u64, u32)> {
         block_async_in_place(
-            query_as!(
-                MessageId,
-                r#"
-                    DELETE FROM messages
-                    WHERE expires_at IS NOT NULL AND expires_at <= ?1
-                    RETURNING
-                        channel_id AS "channel_id: _",
-                        arrived_at AS "arrived_at: _"
-                "#,
-                now_ms,
+            query_as(
+                "SELECT arrived_at, expire_timer FROM messages
+                 WHERE channel_id = ? AND edit IS NULL AND expires_at IS NULL AND expire_timer > 0",
             )
+            .bind(&channel_id)
             .fetch_all(&self.pool),
         )
         .ok_logged()
         .unwrap_or_default()
     }
 
+    fn remove_expired(&self, now_ms: u64) -> Vec<MessageId> {
+        let now_ms = i64::try_from(now_ms).expect("u64 overflow");
+        block_async_in_place(async {
+            let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+            let removed = Self::purge_expired(&mut tx, now_ms).await?;
+            tx.commit().await?;
+            Ok::<_, sqlx::Error>(removed)
+        })
+        .ok_logged()
+        .unwrap_or_default()
+    }
+
     fn next_expiring_at(&self) -> Option<u64> {
-        block_async_in_place(
-            query_scalar!(
-                r#"
-                    SELECT MIN(expires_at) AS "next_expiring_at: u64"
-                    FROM messages
-                    WHERE expires_at IS NOT NULL
-                "#,
+        block_async_in_place(async {
+            let mut db = self.pool.acquire().await?;
+            let live: Option<i64> =
+                query_scalar("SELECT min(expires_at) FROM messages WHERE expires_at IS NOT NULL")
+                    .fetch_one(&mut *db)
+                    .await?;
+            let recovery: Option<i64> =
+                if super::recovery::has_table(&mut db, "recovery_messages").await? {
+                    query_scalar(
+                    "SELECT min(expires_at) FROM recovery_messages WHERE expires_at IS NOT NULL",
+                )
+                .fetch_one(&mut *db)
+                .await?
+                } else {
+                    None
+                };
+            Ok::<_, sqlx::Error>(
+                live.into_iter()
+                    .chain(recovery)
+                    .min()
+                    .map(|at| at.max(0) as u64),
             )
-            .fetch_optional(&self.pool),
-        )
-        .ok_logged()??
+        })
+        .ok_logged()
+        .flatten()
     }
 
     fn store_message(&mut self, channel_id: ChannelId, message: &Message) -> bool {

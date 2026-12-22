@@ -103,7 +103,9 @@ history.
 To import later, quit Gurk and run `gurk --link-history`:
 
 - **Update** keeps local-only messages and adds missing ones. Resolve conflicts
-  in bulk or individually. Gurk skips timed messages and conflicting senders
+  in bulk or individually. If a chat’s disappearing-message timers differ,
+  choose which timer to use. This does not reset existing message deadlines.
+  Gurk skips timed messages and conflicting senders
   at the same timestamp. Local deletion markers are preserved.
 - **Replace** overwrites local history with supported records from your phone.
   Local-only messages and attachment references are lost. Downloaded files remain.
@@ -117,7 +119,8 @@ encrypted database. Cancelling leaves both untouched. Allow space for the staged
 import, recovery data and transaction log.
 
 `gurk --rollback` restores the previous history offline after confirmation.
-**Later local changes are lost.** Expired messages stay expired. Neither command
+**Later local changes are lost.** Messages and their edits expire in both
+the active history and the recovery point. Neither command
 changes your phone history, existing Signal registration or downloaded files.
 Use the same data directory for all commands.
 

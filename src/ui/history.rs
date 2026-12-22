@@ -39,6 +39,35 @@ impl HistoryReview for TerminalReview {
         println!("Local: {local} messages. Incoming: {incoming}. Local only: {only}.");
     }
 
+    fn use_incoming_timer(
+        &self,
+        chat: &str,
+        local: Option<u32>,
+        incoming: Option<u32>,
+    ) -> Result<bool> {
+        fn describe(timer: Option<u32>) -> String {
+            match timer {
+                Some(seconds) => format!("{seconds}s"),
+                None => "off".into(),
+            }
+        }
+        let chat: String = chat.escape_debug().take(80).collect();
+        match Select::new()
+            .with_prompt(format!("Disappearing messages in {chat}"))
+            .items([
+                format!("Keep local timer ({})", describe(local)),
+                format!("Use incoming timer ({})", describe(incoming)),
+                "Cancel update".into(),
+            ])
+            .default(0)
+            .interact_opt()?
+        {
+            Some(0) => Ok(false),
+            Some(1) => Ok(true),
+            _ => bail!("History update cancelled"),
+        }
+    }
+
     fn conflicts(&self, count: usize, skipped: u64) -> Result<Resolution> {
         println!("{count} message conflicts, {skipped} protected or unsafe rows skipped.");
         if count == 0 {

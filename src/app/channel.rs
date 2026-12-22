@@ -37,14 +37,11 @@ impl Channel {
         if let Some(channel) = existing {
             let rename =
                 is_placeholder_name(uuid, &channel.name) && !is_placeholder_name(uuid, name);
-            if !rename && (timer.is_none() || channel.expire_timer.is_some()) {
+            if !rename {
                 return None;
             }
             let mut channel = channel.clone();
-            if rename {
-                channel.name = name.to_owned();
-            }
-            channel.expire_timer = channel.expire_timer.or(timer);
+            channel.name = name.to_owned();
             return Some(channel);
         }
         if name.is_empty() || Uuid::parse_str(name) == Ok(uuid) {
@@ -403,7 +400,6 @@ impl App {
             let timer = message.expire_timer.unwrap();
             let now_ms = crate::util::utc_now_timestamp_msec();
             message.expires_at = Some(now_ms + u64::from(timer) * 1000);
-            self.schedule_expiry(message.expires_at);
         }
 
         let from_current_user = self.user_id == message.from_id;
@@ -516,29 +512,12 @@ impl App {
         if self.timers_activated_for == Some(channel_id) {
             return;
         }
-        let has_timer = channel.expire_timer.is_some_and(|t| t > 0);
-        if !has_timer {
-            return;
-        }
 
         let now_ms = crate::util::utc_now_timestamp_msec();
-        let to_activate: Vec<(u64, u32)> = self
-            .storage
-            .messages(channel_id)
-            .filter_map(|msg| {
-                if msg.expires_at.is_none() && msg.expire_timer.is_some_and(|t| t > 0) {
-                    Some((msg.arrived_at, msg.expire_timer.unwrap()))
-                } else {
-                    None
-                }
-            })
-            .collect();
-
-        for (arrived_at, timer) in to_activate {
+        for (arrived_at, timer) in self.storage.pending_timers(channel_id) {
             let message_id = crate::storage::MessageId::new(channel_id, arrived_at);
             if let Some(mut msg) = self.storage.message(message_id) {
                 msg.expires_at = Some(now_ms + u64::from(timer) * 1000);
-                self.schedule_expiry(msg.expires_at);
                 self.store_message(channel_id, msg);
             }
         }
@@ -546,7 +525,7 @@ impl App {
         self.timers_activated_for = Some(channel_id);
     }
 
-    fn schedule_expiry(&mut self, at: Option<u64>) {
+    pub(super) fn schedule_expiry(&mut self, at: Option<u64>) {
         self.next_expiring_at = [self.next_expiring_at, at].into_iter().flatten().min();
     }
 
@@ -562,6 +541,9 @@ impl App {
 
         let removed = self.storage.remove_expired(now_ms);
         for message_id in removed {
+            if self.editing == Some(message_id) {
+                self.reset_editing();
+            }
             self.remove_message_from_view(message_id.channel_id, message_id.arrived_at);
         }
 

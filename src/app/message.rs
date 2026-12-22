@@ -44,6 +44,7 @@ impl App {
             warn!(message.arrived_at, "dropping message: not stored");
             return false;
         }
+        self.schedule_expiry(message.expires_at);
         if let Some(window) = self.window.as_mut()
             && window.channel_id() == channel_id
         {
@@ -65,6 +66,7 @@ impl App {
         let message =
             self.storage
                 .store_edited_message(channel_id, target_sent_timestamp, message)?;
+        self.schedule_expiry(message.expires_at);
         if let Some(window) = self.window.as_mut()
             && window.channel_id() == channel_id
         {
