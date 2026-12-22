@@ -100,7 +100,7 @@ impl SqliteStorage {
         .await?;
         Ok(removed
             .into_iter()
-            .map(|(channel, at)| MessageId::new(channel, at as u64))
+            .filter_map(|(channel, at)| Some(MessageId::new(channel, at.try_into().ok()?)))
             .collect())
     }
 
@@ -267,6 +267,49 @@ enum MessageConvertError {
 }
 
 impl SqlMessage {
+    async fn fetch<'c>(
+        db: impl sqlx::Executor<'c, Database = Sqlite>,
+        message_id: MessageId,
+    ) -> anyhow::Result<Option<Message>> {
+        let channel_id = &message_id.channel_id;
+        let arrived_at = i64::try_from(message_id.arrived_at)?;
+        let message = query_as!(
+            SqlMessage,
+            r#"
+                    SELECT
+                        m.arrived_at,
+                        m.from_id AS "from_id: _",
+                        m.message,
+                        m.receipt AS "receipt: _",
+                        m.body_ranges AS "body_ranges: _",
+                        m.attachments AS "attachments: _",
+                        m.reactions AS "reactions: _",
+                        q.arrived_at AS "quote_arrived_at: _",
+                        q.from_id AS "quote_from_id: _",
+                        q.message AS quote_message,
+                        q.attachments AS "quote_attachments: _",
+                        q.body_ranges AS "quote_body_ranges: _",
+                        q.receipt AS "quote_receipt: _",
+                        m.edit,
+                        m.edited as "edited: _",
+                        m.deleted as "deleted: _",
+                        m.expire_timer as "expire_timer: _",
+                        m.expires_at as "expires_at: _",
+                        m.link_previews as "link_previews: _"
+                    FROM messages AS m
+                    LEFT JOIN messages AS q ON q.arrived_at = m.quote AND q.channel_id = ?1
+                    WHERE m.channel_id = ?1 AND m.arrived_at = ?2
+                    GROUP BY m.arrived_at
+                    LIMIT 1
+                "#,
+            channel_id,
+            arrived_at
+        )
+        .fetch_optional(db)
+        .await?;
+        Ok(message.map(SqlMessage::convert).transpose()?)
+    }
+
     fn convert(self) -> Result<Message, MessageConvertError> {
         let SqlMessage {
             from_id,
@@ -656,49 +699,9 @@ impl Storage for SqliteStorage {
     }
 
     fn message(&self, message_id: MessageId) -> Option<Message> {
-        let channel_id = &message_id.channel_id;
-        let arrived_at: i64 = message_id
-            .arrived_at
-            .try_into()
-            .map_err(|_| MessageConvertError::InvalidTimestamp)
-            .ok_logged()?;
-        let message = block_async_in_place(
-            query_as!(
-                SqlMessage,
-                r#"
-                    SELECT
-                        m.arrived_at,
-                        m.from_id AS "from_id: _",
-                        m.message,
-                        m.receipt AS "receipt: _",
-                        m.body_ranges AS "body_ranges: _",
-                        m.attachments AS "attachments: _",
-                        m.reactions AS "reactions: _",
-                        q.arrived_at AS "quote_arrived_at: _",
-                        q.from_id AS "quote_from_id: _",
-                        q.message AS quote_message,
-                        q.attachments AS "quote_attachments: _",
-                        q.body_ranges AS "quote_body_ranges: _",
-                        q.receipt AS "quote_receipt: _",
-                        m.edit,
-                        m.edited as "edited: _",
-                        m.deleted as "deleted: _",
-                        m.expire_timer as "expire_timer: _",
-                        m.expires_at as "expires_at: _",
-                        m.link_previews as "link_previews: _"
-                    FROM messages AS m
-                    LEFT JOIN messages AS q ON q.arrived_at = m.quote AND q.channel_id = ?1
-                    WHERE m.channel_id = ?1 AND m.arrived_at = ?2
-                    GROUP BY m.arrived_at
-                    LIMIT 1
-                "#,
-                channel_id,
-                arrived_at
-            )
-            .fetch_optional(&self.pool),
-        );
-        let message = message.ok_logged()??.convert().ok_logged()?;
-        Some(message)
+        block_async_in_place(SqlMessage::fetch(&self.pool, message_id))
+            .ok_logged()
+            .flatten()
     }
 
     fn edits(&self, message_id: MessageId) -> Box<dyn DoubleEndedIterator<Item = Message> + '_> {
@@ -750,7 +753,13 @@ impl Storage for SqliteStorage {
                 .ok_logged()
                 .into_iter()
                 .flatten()
-                .filter_map(|message| message.convert().ok_logged()),
+                .filter_map(move |mut message| {
+                    // Preserved bodies sort first but expose the original timestamp.
+                    if message.arrived_at == !arrived_at {
+                        message.arrived_at = arrived_at;
+                    }
+                    message.convert().ok_logged()
+                }),
         )
     }
 
@@ -922,6 +931,105 @@ impl Storage for SqliteStorage {
                 false
             }
         }
+    }
+
+    fn store_edited_message(
+        &mut self,
+        channel_id: ChannelId,
+        target_sent_timestamp: u64,
+        message: Message,
+    ) -> Option<Message> {
+        block_async_in_place(async {
+            let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+            let target = MessageId::new(channel_id, target_sent_timestamp);
+            let Some(target) = SqlMessage::fetch(&mut *tx, target).await? else {
+                return Ok(None);
+            };
+            if target.from_id != message.from_id {
+                return Ok(None);
+            }
+            let mut original = if let Some(at) = target.edit {
+                let id = MessageId::new(channel_id, at);
+                let Some(original) = SqlMessage::fetch(&mut *tx, id).await? else {
+                    return Ok(None);
+                };
+                original
+            } else {
+                target
+            };
+            if original.from_id != message.from_id || original.edit.is_some() {
+                return Ok(None);
+            }
+
+            let at = i64::try_from(original.arrived_at)?;
+            if !original.edited {
+                // Complementing a nonnegative timestamp gives a unique, internal negative ID.
+                let saved = query(
+                    "INSERT INTO messages (channel_id, arrived_at, from_id, message, quote, receipt,
+                         body_ranges, attachments, reactions, edit, edited, deleted,
+                         expire_timer, expires_at, link_previews)
+                     SELECT channel_id, ~arrived_at, from_id, message, quote, receipt,
+                         body_ranges, attachments, reactions, arrived_at, edited, deleted,
+                         expire_timer, expires_at, link_previews
+                     FROM messages WHERE channel_id = ? AND arrived_at = ?",
+                )
+                .bind(&channel_id)
+                .bind(at)
+                .execute(&mut *tx)
+                .await?;
+                if saved.rows_affected() != 1 {
+                    return Ok(None);
+                }
+            }
+
+            let quote = message.quote.as_ref().map(|q| i64::try_from(q.arrived_at));
+            let inserted = query(
+                "INSERT INTO messages (channel_id, arrived_at, from_id, message, quote, receipt,
+                     body_ranges, attachments, reactions, edit, edited, deleted,
+                     expire_timer, expires_at, link_previews)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 ON CONFLICT(channel_id, arrived_at) DO NOTHING",
+            )
+            .bind(&channel_id)
+            .bind(i64::try_from(message.arrived_at)?)
+            .bind(message.from_id)
+            .bind(message.message.as_deref())
+            .bind(quote.transpose()?)
+            .bind(postcard::to_allocvec(&message.receipt)?)
+            .bind(postcard::to_allocvec(&message.body_ranges)?)
+            .bind(postcard::to_allocvec(&message.attachments)?)
+            .bind(postcard::to_allocvec(&message.reactions)?)
+            .bind(at)
+            .bind(message.edited)
+            .bind(message.deleted)
+            .bind(original.expire_timer)
+            .bind(original.expires_at.map(i64::try_from).transpose()?)
+            .bind(postcard::to_allocvec(&message.link_previews)?)
+            .execute(&mut *tx)
+            .await?;
+            if inserted.rows_affected() != 1 {
+                return Ok(None);
+            }
+
+            let updated = query(
+                "UPDATE messages SET message = ?, edited = TRUE
+                 WHERE channel_id = ? AND arrived_at = ?",
+            )
+            .bind(message.message.as_deref())
+            .bind(&channel_id)
+            .bind(at)
+            .execute(&mut *tx)
+            .await?;
+            if updated.rows_affected() != 1 {
+                return Ok(None);
+            }
+            tx.commit().await?;
+            original.message = message.message;
+            original.edited = true;
+            Ok::<_, anyhow::Error>(Some(original))
+        })
+        .ok_logged()
+        .flatten()
     }
 
     fn remove_message(&mut self, message_id: MessageId) {

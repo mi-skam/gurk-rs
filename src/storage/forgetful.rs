@@ -65,6 +65,15 @@ impl Storage for ForgetfulStorage {
         true
     }
 
+    fn store_edited_message(
+        &mut self,
+        _channel_id: ChannelId,
+        _target_sent_timestamp: u64,
+        _message: Message,
+    ) -> Option<Message> {
+        None
+    }
+
     fn remove_message(&mut self, _message_id: MessageId) {}
 
     fn names(&self) -> Box<dyn Iterator<Item = (Uuid, String)> + '_> {

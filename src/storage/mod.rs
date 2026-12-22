@@ -68,60 +68,15 @@ pub trait Storage {
     /// the same timestamp.
     fn store_message(&mut self, channel_id: ChannelId, message: &Message) -> bool;
 
-    /// Applies an edit and returns the updated original message, or `None` if the message pointed
-    /// to by `target_sent_timestamp` does not exist, is not from the author of the edit, or if
-    /// the edit would overwrite another author's message.
+    /// Atomically preserves the first body, inserts a revision, and updates the original.
+    /// The target may be the original or a previous revision by the same author.
+    /// Returns None without changing storage if the target is invalid or the revision ID is taken.
     fn store_edited_message(
         &mut self,
         channel_id: ChannelId,
-        target_sent_timestampt: u64,
+        target_sent_timestamp: u64,
         message: Message,
-    ) -> Option<Message> {
-        // Note: target_sent_timestamp points to the previous edit or the original message
-        let prev_edited = self.message(MessageId::new(channel_id, target_sent_timestampt))?;
-        // only the author can edit a message
-        if prev_edited.from_id != message.from_id {
-            return None;
-        }
-        // get original message
-        let mut original = if let Some(arrived_at) = prev_edited.edit {
-            // previous edit => get original message
-            let original = self.message(MessageId::new(channel_id, arrived_at))?;
-            if original.from_id != message.from_id {
-                return None;
-            }
-            original
-        } else {
-            // original message => first edit
-            let original = prev_edited;
-            // preserve body of the original message; it is replaced below
-            let mut preserved = original.clone();
-            preserved.arrived_at = original.arrived_at + 1;
-            preserved.edit = Some(original.arrived_at);
-            self.store_message(channel_id, &preserved).then_some(())?;
-
-            original
-        };
-
-        // store the incoming edit
-        let body = message.message.clone();
-        self.store_message(
-            channel_id,
-            &Message {
-                edit: Some(original.arrived_at),
-                expire_timer: original.expire_timer,
-                expires_at: original.expires_at,
-                ..message
-            },
-        )
-        .then_some(())?;
-
-        // override the body of the original message
-        original.message = body;
-        original.edited = true;
-        self.store_message(channel_id, &original);
-        Some(original)
-    }
+    ) -> Option<Message>;
 
     /// Marks a message as deleted (remote delete / delete for everyone).
     ///
