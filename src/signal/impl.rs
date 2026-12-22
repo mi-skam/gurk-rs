@@ -8,7 +8,6 @@ use presage::libsignal_service::content::ContentBody;
 use presage::libsignal_service::prelude::ProfileKey;
 use presage::libsignal_service::protocol::ServiceId;
 use presage::libsignal_service::sender::AttachmentSpec;
-use presage::manager::Registered;
 use presage::model::contacts::Contact;
 use presage::model::groups::Group;
 use presage::model::messages::Received;
@@ -17,7 +16,6 @@ use presage::proto::{
     AttachmentPointer, DataMessage, EditMessage, GroupContextV2, ReceiptMessage, SyncMessage,
 };
 use presage::store::ContentsStore;
-use presage_store_sqlite::SqliteStore;
 use sha2::Digest;
 use tokio::sync::oneshot;
 use tokio_stream::Stream;
@@ -29,22 +27,18 @@ use crate::receipt::Receipt;
 use crate::util::utc_now_timestamp_msec;
 
 use super::{
-    Attachment, GroupMasterKeyBytes, LocalPool, ProfileKeyBytes, Recipient, ResolvedGroup,
+    Attachment, GroupMasterKeyBytes, LocalPool, Manager, ProfileKeyBytes, Recipient, ResolvedGroup,
     SignalManager, attachment,
 };
 
 pub(super) struct PresageManager {
-    manager: presage::Manager<SqliteStore, Registered>,
+    manager: Manager,
     data_dir: PathBuf,
     local_pool: LocalPool,
 }
 
 impl PresageManager {
-    pub(super) fn new(
-        manager: presage::Manager<SqliteStore, Registered>,
-        data_dir: PathBuf,
-        local_pool: LocalPool,
-    ) -> Self {
+    pub(super) fn new(manager: Manager, data_dir: PathBuf, local_pool: LocalPool) -> Self {
         Self {
             manager,
             data_dir,
@@ -573,7 +567,7 @@ fn channel_to_conversation_id(channel: &Channel) -> presage::proto::Conversation
 }
 
 async fn upload_attachments(
-    manager: &presage::Manager<SqliteStore, Registered>,
+    manager: &Manager,
     attachments: Vec<(AttachmentSpec, Vec<u8>)>,
     data_message: &mut DataMessage,
 ) -> anyhow::Result<()> {

@@ -1,4 +1,3 @@
-//! Backup references follow their definitions. Keep only the indexes and pending channels.
 use std::collections::HashMap;
 
 use anyhow::{Result, ensure};
@@ -117,7 +116,6 @@ impl Mapper {
             DirectionalDetails::Outgoing(_) if author == self.own_id => {}
             _ => return None,
         }
-        // Never descend into revisions, including those of deleted messages.
         if matches!(item.item, Some(Item::RemoteDeletedMessage(_))) {
             let mut tombstone = Message::new(author, None, [], item.dateSent, vec![]);
             tombstone.deleted = true;
@@ -147,8 +145,7 @@ impl Mapper {
         }
         let mut message = Message::text(author, item.dateSent, body);
         message.edited = !item.revisions.is_empty();
-        // SQL resolves quotes by channel and timestamp. Never copy a quoted body
-        // from the backup, since its source may have expired or been deleted.
+        // Resolve quotes locally: the original may have expired or been deleted.
         if let Some(q) = standard.quote.into_option()
             && q.type_.enum_value() == Ok(pb::quote::Type::NORMAL)
             && let Some(sent) = q.targetSentTimestamp.filter(|t| SENT_MS.contains(t))
