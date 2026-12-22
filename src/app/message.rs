@@ -1,5 +1,4 @@
 use std::borrow::Cow;
-use std::cmp::Reverse;
 use std::time::Instant;
 
 use anyhow::{Context as _, anyhow};
@@ -857,6 +856,12 @@ impl App {
     }
 
     fn handle_receipt(&mut self, sender_uuid: Uuid, receipt: Receipt, mut timestamps: Vec<u64>) {
+        if timestamps.is_empty() || receipt == Receipt::Nothing {
+            return;
+        }
+        timestamps.sort_unstable();
+        timestamps.dedup();
+
         let sender_channels: Vec<ChannelId> = self
             .channels()
             .iter()
@@ -871,43 +876,24 @@ impl App {
             .map(|channel| channel.id)
             .collect();
 
-        timestamps.sort_unstable_by_key(|&ts| Reverse(ts));
-        if timestamps.is_empty() {
-            return;
-        }
-
-        let mut found_channel_id = None;
-        let mut messages_to_store = Vec::new();
-
-        'outer: for channel_id in sender_channels {
-            let mut messages = self.storage.messages(channel_id).rev();
-            for &ts in &timestamps {
-                // Note: `&mut` is needed to advance the iterator `messages` with each `ts`.
-                // Since these are sorted in reverse order, we can continue advancing messages
-                // without consuming them.
-                if let Some(msg) = (&mut messages)
-                    .take_while(|msg| msg.arrived_at >= ts)
-                    .find(|msg| msg.arrived_at == ts)
-                {
-                    let mut msg = msg;
-                    if msg.receipt < receipt {
-                        msg.receipt = msg.receipt.max(receipt);
-                        messages_to_store.push(msg);
-                    }
-                    found_channel_id = Some(channel_id);
+        // A receipt batch belongs to the first matching channel, even on a replay.
+        for channel_id in sender_channels {
+            let updated = match self.storage.advance_receipts(channel_id, &timestamps, receipt) {
+                Ok(None) => continue,
+                Ok(Some(updated)) => updated,
+                Err(error) => {
+                    error!(%error, "failed to update receipts");
+                    return;
+                }
+            };
+            if let Some(window) = self.window.as_mut()
+                && window.channel_id() == channel_id
+            {
+                for timestamp in updated {
+                    window.advance_receipt(timestamp, receipt);
                 }
             }
-
-            if found_channel_id.is_some() {
-                // if one ts was found, then all other ts have to be in the same channel
-                break 'outer;
-            }
-        }
-
-        if let Some(channel_id) = found_channel_id {
-            for message in messages_to_store {
-                self.store_message(channel_id, message);
-            }
+            break;
         }
     }
 
@@ -1073,11 +1059,7 @@ impl App {
             }
 
             // find the last read message in this channel
-            let Some(last_read_at) = read_at.iter().rev().copied().find(|&timestamp| {
-                self.storage
-                    .message(MessageId::new(channel.id, timestamp))
-                    .is_some()
-            }) else {
+            let Some(last_read_at) = self.storage.latest_read_timestamp(channel.id, &read_at) else {
                 continue;
             };
 

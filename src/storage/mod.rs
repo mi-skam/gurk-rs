@@ -6,6 +6,7 @@ use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
 use crate::data::{Channel, ChannelId, Message};
+use crate::receipt::Receipt;
 
 pub use copy::sync_from_signal;
 pub use forgetful::ForgetfulStorage;
@@ -50,6 +51,18 @@ pub trait Storage {
     fn last_message(&self, channel_id: ChannelId) -> Option<Message> {
         self.messages_tail(channel_id, 1).pop()
     }
+
+    /// Advances receipts on original messages. Returns changed timestamps, or `None`
+    /// if the channel contained no matching messages.
+    fn advance_receipts(
+        &mut self,
+        channel_id: ChannelId,
+        timestamps: &[u64],
+        receipt: Receipt,
+    ) -> anyhow::Result<Option<Vec<u64>>>;
+
+    /// Latest matching sync read timestamp, given timestamps in ascending order.
+    fn latest_read_timestamp(&self, channel_id: ChannelId, timestamps: &[u64]) -> Option<u64>;
 
     fn messages_count_after(&self, channel_id: ChannelId, arrived_at: u64) -> usize;
 

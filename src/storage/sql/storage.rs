@@ -1,6 +1,6 @@
 use anyhow::Context as _;
 use sqlx::{
-    Sqlite, SqlitePool, Transaction,
+    QueryBuilder, Sqlite, SqlitePool, Transaction,
     sqlite::{SqliteConnectOptions, SqliteJournalMode, SqliteSynchronous},
 };
 use sqlx::{query, query_as, query_scalar};
@@ -394,6 +394,20 @@ struct SqlName {
     name: String,
 }
 
+// Keep timestamp lists below SQLite's variable limit, including channel and receipt.
+const RECEIPT_BATCH: usize = 500;
+
+fn push_receipt_filter(query: &mut QueryBuilder<Sqlite>, channel_id: &ChannelId, timestamps: &[u64]) {
+    query.push(" WHERE channel_id = ").push_bind(channel_id);
+    query.push(" AND arrived_at IN (");
+    let mut values = query.separated(", ");
+    for &timestamp in timestamps {
+        // Out-of-range timestamps cannot match a SQLite integer.
+        values.push_bind(i64::try_from(timestamp).ok());
+    }
+    query.push(")");
+}
+
 impl Storage for SqliteStorage {
     fn channels(&self) -> Vec<Channel> {
         let channels = block_async_in_place(
@@ -761,6 +775,62 @@ impl Storage for SqliteStorage {
                     message.convert().ok_logged()
                 }),
         )
+    }
+
+    fn advance_receipts(
+        &mut self,
+        channel_id: ChannelId,
+        timestamps: &[u64],
+        receipt: Receipt,
+    ) -> anyhow::Result<Option<Vec<u64>>> {
+        block_async_in_place(async {
+            let mut tx = self.pool.begin().await?;
+            let mut matched = false;
+            let mut updated = Vec::new();
+            for batch in timestamps.chunks(RECEIPT_BATCH) {
+                let mut select = QueryBuilder::new("SELECT arrived_at, receipt FROM messages");
+                push_receipt_filter(&mut select, &channel_id, batch);
+                let rows = select
+                    .push(" AND edit IS NULL")
+                    .build_query_as::<(u64, Option<BlobData<Receipt>>)>()
+                    .fetch_all(&mut *tx)
+                    .await?;
+                matched |= !rows.is_empty();
+                let start = updated.len();
+                for (timestamp, current) in rows {
+                    if current.map(BlobData::into_inner).unwrap_or_default() < receipt {
+                        updated.push(timestamp);
+                    }
+                }
+                if updated.len() > start {
+                    let mut update = QueryBuilder::new("UPDATE messages SET receipt = ");
+                    update.push_bind(BlobData(receipt));
+                    push_receipt_filter(&mut update, &channel_id, &updated[start..]);
+                    update.build().execute(&mut *tx).await?;
+                }
+            }
+            tx.commit().await?;
+            Ok(matched.then_some(updated))
+        })
+    }
+
+    fn latest_read_timestamp(&self, channel_id: ChannelId, timestamps: &[u64]) -> Option<u64> {
+        block_async_in_place(async {
+            for batch in timestamps.rchunks(RECEIPT_BATCH) {
+                let mut select = QueryBuilder::new("SELECT MAX(arrived_at) FROM messages");
+                push_receipt_filter(&mut select, &channel_id, batch);
+                let latest = select
+                    .build_query_scalar::<Option<u64>>()
+                    .fetch_one(&self.pool)
+                    .await?;
+                if latest.is_some() {
+                    return Ok(latest);
+                }
+            }
+            Ok::<_, sqlx::Error>(None)
+        })
+        .ok_logged()
+        .flatten()
     }
 
     fn messages_count_after(&self, channel_id: ChannelId, arrived_at: u64) -> usize {
