@@ -36,6 +36,7 @@ pub async fn ensure_linked_device(
     local_pool: LocalPool,
     config: &Config,
     passphrase: &Passphrase,
+    history: Option<&crate::storage::SqliteStorage>,
 ) -> anyhow::Result<Box<dyn SignalManager + Send>> {
     let path = config.signal_db_path();
     info!(path =% path.display(), "opening signal storage");
@@ -60,14 +61,14 @@ pub async fn ensure_linked_device(
                 )))
             }
             Err(presage::Error::NotYetRegisteredError) => {
-                relink_device(local_pool, config, store).await
+                relink_device(local_pool, config, store, history).await
             }
             Err(error) => Err(error).context(
                 "error loading manager. Try again later or run with --relink to force relink",
             ),
         }
     } else {
-        relink_device(local_pool, config, store).await
+        relink_device(local_pool, config, store, history).await
     }
 }
 
@@ -75,6 +76,7 @@ async fn relink_device(
     local_pool: LocalPool,
     config: &Config,
     store: SqliteStore,
+    history: Option<&crate::storage::SqliteStorage>,
 ) -> anyhow::Result<Box<dyn SignalManager + Send>> {
     // explicit relink => link device
     let device_name = config
@@ -94,12 +96,17 @@ async fn relink_device(
                 .unwrap_or_default();
             format!("gurk{at_hostname}")
         });
+    let device_name = if history.is_some() {
+        format!("{device_name} (history)")
+    } else {
+        device_name
+    };
     println!("Linking new device with device name: {device_name}");
 
     let (tx, rx) = oneshot::channel();
 
     let link_task = async move {
-        presage::Manager::link_secondary_device(
+        presage::Manager::link_before_group_sync(
             store,
             SignalServers::Production,
             device_name.clone(),
@@ -111,11 +118,14 @@ async fn relink_device(
 
     let tempdir = tempfile::tempdir().context("failed to create tempdir")?;
     let path = tempdir.path().join("qrcode.png");
-    let qrcode_task = gen_qr_code(rx, &path);
+    let qrcode_task = gen_qr_code(rx, &path, history.is_some());
 
     let (manager, _) = tokio::try_join!(link_task, qrcode_task)?;
     drop(tempdir);
-    // make sure tempdir is dropped *after* qrcode_task
+    if let Some(storage) = history {
+        crate::history::receive(&manager, storage).await?;
+    }
+    manager.sync_linked_groups().await;
 
     Ok(Box::new(PresageManager::new(
         manager,
@@ -124,9 +134,13 @@ async fn relink_device(
     )))
 }
 
-async fn gen_qr_code(rx: oneshot::Receiver<Url>, path: &Path) -> anyhow::Result<()> {
-    let url = rx.await.map_err(|e| anyhow!("error linking device {e}"))?;
+async fn gen_qr_code(rx: oneshot::Receiver<Url>, path: &Path, history: bool) -> anyhow::Result<()> {
+    let mut url = rx.await.map_err(|e| anyhow!("error linking device {e}"))?;
 
+    if history {
+        url.query_pairs_mut().append_pair("capabilities", "backup5");
+        println!("Choose Transfer Message History on your phone when linking.");
+    }
     let qr = qrcode::QrCode::new(url.to_string())?;
 
     // Save QR code as PNG

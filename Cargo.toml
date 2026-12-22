@@ -34,11 +34,15 @@ lto = "thin"
 debug = true
 
 [features]
-dev = ["prost", "base64", "serde_json"]
+dev = ["prost", "base64", "serde_json", "libsignal-message-backup/json"]
 
 [dependencies]
-presage = { git = "https://github.com/whisperfish/presage", rev = "10d41fc421f33523a1d5a589812dcbaf0c399dcf", default-features = false, features = ["cdsi"] }
-presage-store-sqlite = { git = "https://github.com/whisperfish/presage", rev = "10d41fc421f33523a1d5a589812dcbaf0c399dcf", default-features = false }
+libsignal-message-backup = { git = "https://github.com/signalapp/libsignal", tag = "v0.106.2", features = ["test-util"] }
+libsignal-account-keys = { git = "https://github.com/signalapp/libsignal", tag = "v0.106.2" }
+protobuf = "3.7.2"
+futures = "0.3"
+presage = { git = "https://github.com/mi-skam/presage", rev = "6eacf235fc0b5d00061eb5a0b0257c700104c4a0", default-features = false, features = ["cdsi"] }
+presage-store-sqlite = { git = "https://github.com/mi-skam/presage", rev = "6eacf235fc0b5d00061eb5a0b0257c700104c4a0", default-features = false }
 
 # dev feature dependenciestoml
 prost = { version = "0.14.4", optional = true }
@@ -132,7 +136,7 @@ name = "app"
 harness = false
 required-features = ["dev"]
 
-# [patch."https://github.com/whisperfish/presage.git"]
+# [patch."https://github.com/mi-skam/presage"]
 # presage = { path = "../presage/presage" }
 # presage-store-sqlite = { path = "../presage/presage-store-sqlite" }
 #
@@ -144,3 +148,7 @@ required-features = ["dev"]
 # - Disable atexit cleanup in sqlcipher, which unsafe when other threads may
 #   still be closing database connections.
 libsqlite3-sys = { version = "0.36.0", git = "https://github.com/boxdot/rusqlite", rev = 'a2f393913d9994645c94810498bef07b2183b3dc' }
+
+[[example]]
+name = "inspect_history"
+required-features = ["dev"]
