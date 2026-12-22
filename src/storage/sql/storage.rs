@@ -1,5 +1,6 @@
+use anyhow::Context as _;
 use sqlx::{
-    SqlitePool,
+    Sqlite, SqlitePool, Transaction,
     sqlite::{SqliteConnectOptions, SqliteJournalMode, SqliteSynchronous},
 };
 use sqlx::{query, query_as, query_scalar};
@@ -27,6 +28,19 @@ pub struct SqliteStorage {
 }
 
 impl SqliteStorage {
+    pub(crate) async fn begin_history(&self) -> anyhow::Result<HistoryTransaction<'_>> {
+        // Reserve the writer before checking freshness so another writer cannot race us.
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let occupied: bool = query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM channels) OR EXISTS(SELECT 1 FROM messages)
+                 OR EXISTS(SELECT 1 FROM names) OR EXISTS(SELECT 1 FROM metadata)",
+        )
+        .fetch_one(&mut *tx)
+        .await?;
+        anyhow::ensure!(!occupied, "history import requires empty storage");
+        Ok(HistoryTransaction(Some(tx)))
+    }
+
     pub async fn maybe_encrypt_and_open(
         url: &Url,
         passphrase: &Passphrase,
@@ -73,6 +87,83 @@ impl SqliteStorage {
         sqlx::migrate!().run(&pool).await?;
 
         Ok(Self { pool })
+    }
+}
+
+/// A fresh history import. Only a successful insert restores the transaction,
+/// so a failed or cancelled insert rolls back even if the caller ignores the error.
+pub(crate) struct HistoryTransaction<'a>(Option<Transaction<'a, Sqlite>>);
+
+impl<'a> HistoryTransaction<'a> {
+    fn take(&mut self) -> anyhow::Result<Transaction<'a, Sqlite>> {
+        self.0.take().context("history import already aborted")
+    }
+
+    pub(crate) async fn insert_channel(&mut self, channel: &Channel) -> anyhow::Result<()> {
+        let mut tx = self.take()?;
+        let group = channel.group_data.as_ref();
+        query(
+            "INSERT INTO channels (id, name, group_master_key, group_revision, group_members,
+                                   muted, expire_timer)
+             VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING",
+        )
+        .bind(&channel.id)
+        .bind(&channel.name)
+        .bind(group.map(|g| &g.master_key_bytes[..]))
+        .bind(group.map(|g| g.revision))
+        .bind(
+            group
+                .map(|g| postcard::to_allocvec(&g.members))
+                .transpose()?,
+        )
+        .bind(channel.muted)
+        .bind(channel.expire_timer)
+        .execute(&mut *tx)
+        .await?;
+        self.0 = Some(tx);
+        Ok(())
+    }
+
+    /// Returns false if the channel already contains a message at this timestamp.
+    pub(crate) async fn insert_message(
+        &mut self,
+        channel_id: ChannelId,
+        message: &Message,
+    ) -> anyhow::Result<bool> {
+        let mut tx = self.take()?;
+        let quote = message.quote.as_ref().map(|q| q.arrived_at);
+        // Use BlobData's postcard format, but propagate serialization errors instead of NULL.
+        let result = query(
+            "INSERT INTO messages (channel_id, arrived_at, from_id, message, quote, receipt,
+                                   body_ranges, attachments, reactions, edit, edited, deleted,
+                                   expire_timer, expires_at, link_previews)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(channel_id, arrived_at) DO NOTHING",
+        )
+        .bind(&channel_id)
+        .bind(i64::try_from(message.arrived_at)?)
+        .bind(message.from_id)
+        .bind(message.message.as_deref())
+        .bind(quote.map(i64::try_from).transpose()?)
+        .bind(postcard::to_allocvec(&message.receipt)?)
+        .bind(postcard::to_allocvec(&message.body_ranges)?)
+        .bind(postcard::to_allocvec(&message.attachments)?)
+        .bind(postcard::to_allocvec(&message.reactions)?)
+        .bind(message.edit.map(i64::try_from).transpose()?)
+        .bind(message.edited)
+        .bind(message.deleted)
+        .bind(message.expire_timer)
+        .bind(message.expires_at.map(i64::try_from).transpose()?)
+        .bind(postcard::to_allocvec(&message.link_previews)?)
+        .execute(&mut *tx)
+        .await?;
+        self.0 = Some(tx);
+        Ok(result.rows_affected() != 0)
+    }
+
+    pub(crate) async fn commit(mut self) -> anyhow::Result<()> {
+        self.take()?.commit().await?;
+        Ok(())
     }
 }
 

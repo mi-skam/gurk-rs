@@ -56,6 +56,9 @@ struct Args {
     /// Relinks the device (helpful when device was unlinked)
     #[arg(long)]
     relink: bool,
+    /// Link a new device and request chat history in a NEW --data-dir
+    #[arg(long, requires = "data_dir", conflicts_with_all = ["relink", "verbosity"])]
+    link_history: bool,
     /// Request contacts from the primary device now, even if recently requested
     #[arg(long)]
     sync_contacts: bool,
@@ -84,6 +87,13 @@ struct Args {
 fn main() -> anyhow::Result<()> {
     let mut args = Args::parse();
 
+    if args.link_history {
+        let dir = args.data_dir.as_ref().context("provide a new --data-dir")?;
+        anyhow::ensure!(
+            !dir.try_exists()?,
+            "--link-history requires a new --data-dir; existing data is never replaced"
+        );
+    }
     let _guard = if args.verbosity {
         let file_appender = tracing_appender::rolling::never("./", "gurk.log");
         let (non_blocking, guard) = tracing_appender::non_blocking(file_appender);
@@ -132,7 +142,13 @@ fn main() -> anyhow::Result<()> {
         .worker_threads(2)
         .enable_all()
         .build()?;
-    runtime.block_on(run(config, passphrase, args.relink, args.sync_contacts))
+    runtime.block_on(run(
+        config,
+        passphrase,
+        args.relink,
+        args.sync_contacts,
+        args.link_history,
+    ))
 }
 
 async fn is_online() -> bool {
@@ -162,14 +178,20 @@ async fn run(
     passphrase: Passphrase,
     relink: bool,
     sync_contacts: bool,
+    link_history: bool,
 ) -> anyhow::Result<()> {
-    fs::create_dir_all(&config.data_dir).context("could not create data dir")?;
+    if link_history {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&config.data_dir)
+            .context("cannot create new history directory")?;
+    } else {
+        fs::create_dir_all(&config.data_dir).context("could not create data dir")?;
+    }
     let local_pool = LocalPool::new();
 
-    let mut signal_manager =
-        signal::ensure_linked_device(relink, local_pool.clone(), &config, &passphrase).await?;
-
-    let mut storage: Box<dyn Storage> = {
+    let storage = {
         let url = match config
             .sqlite
             .as_ref()
@@ -181,11 +203,19 @@ async fn run(
         };
 
         debug!(%url, "opening sqlite data storage");
-        let sqlite_storage = SqliteStorage::maybe_encrypt_and_open(&url, &passphrase, false)
+        SqliteStorage::maybe_encrypt_and_open(&url, &passphrase, false)
             .await
-            .with_context(|| format!("failed to open sqlite data storage at: {url}"))?;
-        Box::new(sqlite_storage)
+            .with_context(|| format!("failed to open sqlite data storage at: {url}"))?
     };
+    let mut signal_manager = signal::ensure_linked_device(
+        relink,
+        local_pool.clone(),
+        &config,
+        &passphrase,
+        link_history.then_some(&storage),
+    )
+    .await?;
+    let mut storage: Box<dyn Storage> = Box::new(storage);
 
     sync_from_signal(&*signal_manager, &mut *storage).await;
 

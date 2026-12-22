@@ -101,6 +101,29 @@ Run `gurk --sync-contacts` to request them on startup without relinking.
 A sync adds named contacts, not historical messages. Only contacts shared
 by the primary device can appear this way.
 
+## Link a separate device with history (experimental)
+
+Quit Gurk. Choose a **new absolute directory** under a private, existing
+parent and run `gurk --link-history --data-dir "$HOME/gurk-history"`. Scan
+the QR from Signal's Linked Devices screen and choose to transfer messages.
+This uses another device slot. The new device name ends in `(history)`.
+Do not unlink your original device. Normal `gurk` still uses the original
+profile; reopen the new one with `gurk --data-dir "$HOME/gurk-history"`.
+The two profiles share configuration, not messages or sessions.
+
+This is a one-time import during linking, not a way to backfill an existing
+profile. Do not combine with `--relink` or verbose logging. If the phone skips
+transfer, the device can still link without history. A transfer failure may
+leave a linked device; check Linked Devices before trying a new directory.
+Unlink only the extra device if you abandon the trial.
+
+The importer handles text and captions, current edit bodies, reactions and
+available quote references in supported direct, self and group chats. It
+skips disappearing, view-once and deleted messages, media files, prior edits,
+unsupported identities and other item types. It does not import read states.
+The encrypted download is limited to 512 MiB, expanded records to 2 GiB and
+individual frames to 8 MiB. Validation and writes are all-or-nothing.
+
 ## Chat
 
 [![chat-qr](chat-qr.png)][chat-link]

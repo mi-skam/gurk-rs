@@ -11,6 +11,9 @@ pub mod data;
 pub mod dev;
 pub(crate) mod emoji;
 pub mod event;
+mod history;
+#[cfg(feature = "dev")]
+pub use history::inspect_fixture;
 pub(crate) mod images;
 pub mod input;
 pub mod onboarding;
