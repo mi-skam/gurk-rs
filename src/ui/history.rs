@@ -101,21 +101,36 @@ impl HistoryReview for TerminalReview {
         } = conflict;
         let chat: String = chat.escape_debug().take(Version::CHAT_LIMIT).collect();
         let kind = if edit { "edit" } else { "message" };
+        let start = preview_start(local.body.as_deref(), incoming.body.as_deref());
         let choices = [
-            label(local, "Local"),
-            label(incoming, "Incoming"),
+            label(&local, "Local", start),
+            label(&incoming, "Incoming", start),
+            "Show both full texts".into(),
             "Cancel update".into(),
         ];
-        match Select::new()
-            .with_prompt(format!("Conflict {n} of {total} in {chat}, {kind} {time}"))
-            .items(choices)
-            .default(0)
-            .report(false)
-            .interact_opt()?
-        {
-            Some(0) => Ok(false),
-            Some(1) => Ok(true),
-            _ => bail!("History update cancelled"),
+        loop {
+            match Select::new()
+                .with_prompt(format!("Conflict {n} of {total} in {chat}, {kind} {time}"))
+                .items(&choices)
+                .default(0)
+                .report(false)
+                .interact_opt()?
+            {
+                Some(0) => return Ok(false),
+                Some(1) => return Ok(true),
+                Some(2) => {
+                    for (side, version) in [("Local", &local), ("Incoming", &incoming)] {
+                        if version.deleted {
+                            eprintln!("{side} [deleted]");
+                        } else if let Some(body) = &version.body {
+                            eprintln!("{side} {body:?}");
+                        } else {
+                            eprintln!("{side} [no text]");
+                        }
+                    }
+                }
+                _ => bail!("History update cancelled"),
+            }
         }
     }
 
@@ -139,18 +154,51 @@ impl HistoryReview for TerminalReview {
     }
 }
 
-fn label(version: Version, side: &str) -> String {
+const BODY_LIMIT: usize = 80;
+
+// Count source bytes without splitting a character or its terminal escape.
+fn preview_bytes(chars: impl Iterator<Item = char>, mut remaining: usize) -> usize {
+    chars
+        .map_while(|c| {
+            remaining = remaining.checked_sub(c.escape_debug().count())?;
+            Some(c.len_utf8())
+        })
+        .sum()
+}
+
+fn preview_start(local: Option<&str>, incoming: Option<&str>) -> usize {
+    let (Some(local), Some(incoming)) = (local, incoming) else {
+        return 0;
+    };
+    if local == incoming
+        || [local, incoming]
+            .iter()
+            .all(|body| preview_bytes(body.chars(), BODY_LIMIT) == body.len())
+    {
+        return 0;
+    }
+    let common: usize = local
+        .chars()
+        .zip(incoming.chars())
+        .take_while(|(a, b)| a == b)
+        .map(|(c, _)| c.len_utf8())
+        .sum();
+    // Keep some shared context before the first difference.
+    common - preview_bytes(local[..common].chars().rev(), BODY_LIMIT / 4)
+}
+
+fn label(version: &Version, side: &str, start: usize) -> String {
     if version.deleted {
         return format!("{side} [deleted]");
     }
-    let body: String = version
-        .body
-        .as_deref()
-        .unwrap_or_default()
-        .escape_debug()
-        .take(Version::BODY_LIMIT)
-        .collect();
-    let mut label = format!("{side} \"{body}\"");
+    let mut label = if let Some(body) = &version.body {
+        let end = start + preview_bytes(body[start..].chars(), BODY_LIMIT);
+        let before = if start > 0 { "…" } else { "" };
+        let after = if end < body.len() { "…" } else { "" };
+        format!("{side} {before}{:?}{after}", &body[start..end])
+    } else {
+        format!("{side} [no text]")
+    };
     if version.edited {
         label.push_str(" [edited]");
     }

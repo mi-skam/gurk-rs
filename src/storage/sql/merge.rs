@@ -202,7 +202,6 @@ pub(crate) struct Version {
 
 impl Version {
     pub const CHAT_LIMIT: usize = 32;
-    pub const BODY_LIMIT: usize = 80;
 
     pub fn reactions(&self) -> &[(Uuid, String)] {
         self.reactions
@@ -235,14 +234,13 @@ async fn preview(db: &mut SqliteConnection, id: i64) -> Result<Option<Conflict>>
                     i.body_ranges, i.link_previews, 1 AS side
              FROM temp.merge_plan p JOIN incoming.messages i ON i.rowid = p.id WHERE p.id = ?1
          )
-         SELECT substr(message, 1, ?2) AS body, deleted, edited, quote, reactions,
+         SELECT CASE WHEN NOT deleted THEN message END AS body, deleted, edited, quote, reactions,
                 IFNULL(attachments, X'00') != X'00' AS files,
                 IFNULL(body_ranges, X'00') != X'00' AS ranges,
                 IFNULL(link_previews, X'00') != X'00' AS previews
          FROM versions ORDER BY side",
     )
     .bind(id)
-    .bind(Version::BODY_LIMIT as i64)
     .fetch(db);
     Ok(Some(Conflict {
         chat,
