@@ -1,4 +1,5 @@
 mod attachment;
+pub(crate) mod history;
 mod r#impl;
 mod local_pool;
 mod manager;
