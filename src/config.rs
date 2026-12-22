@@ -12,8 +12,8 @@ use std::{fmt, fs};
 
 use crate::{command::ModeKeybindingConfig, passphrase::Passphrase};
 
-const GURK_DB_NAME: &str = "gurk.sqlite";
-const SIGNAL_DB_NAME: &str = "signal.sqlite";
+pub(crate) const GURK_DB_NAME: &str = "gurk.sqlite";
+pub(crate) const SIGNAL_DB_NAME: &str = "signal.sqlite";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Config {
@@ -380,7 +380,7 @@ pub struct SqliteConfig {
 
 impl SqliteConfig {
     fn default_db_url() -> Url {
-        let path = default_data_dir().join("gurk.sqlite");
+        let path = default_data_dir().join(GURK_DB_NAME);
         format!("sqlite://{}", path.display())
             .parse()
             .expect("invalid default sqlite path")

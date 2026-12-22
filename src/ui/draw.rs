@@ -90,11 +90,11 @@ fn draw_select_channel_popup(f: &mut Frame, select_channel: &mut SelectChannel) 
             .borders(Borders::ALL)
             .title(match select_channel.lookup {
                 RecipientLookup::Idle if select_channel.input.data.starts_with('@') => {
-                    "Enter: look up exact username"
+                    "Enter: look up username"
                 }
-                RecipientLookup::Idle if phone => "Enter: look up exact +E.164 number",
+                RecipientLookup::Idle if phone => "Enter: look up number",
                 RecipientLookup::Idle => "Chats, contacts, @username.42 or +E.164",
-                RecipientLookup::InvalidPhone => "Invalid number: use +countrycode and digits",
+                RecipientLookup::InvalidPhone => "Use + and country code, digits only",
                 RecipientLookup::Pending { .. } if phone => "Looking up number…",
                 RecipientLookup::NotFound if phone => "No discoverable match",
                 RecipientLookup::Failed if phone => "Phone lookup failed",
@@ -159,8 +159,19 @@ fn draw_channels(f: &mut Frame, app: &mut App, area: Rect) {
     f.render_stateful_widget(channels, area, &mut app.channels.state);
 
     if no_channels {
+        let picker = app
+            .active_bindings()
+            .flatten()
+            .unique_by(|(key, _)| *key)
+            .filter(|(_, cmd)| **cmd == Command::ToggleChannelModal)
+            .map(|(key, _)| key.to_string())
+            .min();
+        let mut hint = String::from("No chats yet");
+        if let Some(key) = picker {
+            hint.push_str(&format!("\nPress {key} to find a contact"));
+        }
         f.render_widget(
-            Paragraph::new("No chats yet\nPress Ctrl-P for contacts, @username.42 or +E.164")
+            Paragraph::new(hint)
                 .wrap(Wrap { trim: true })
                 .centered()
                 .block(Block::default().padding(Padding::top(area.height / 2))),

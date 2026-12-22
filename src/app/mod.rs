@@ -160,7 +160,7 @@ impl App {
 
     pub fn get_input(&mut self) -> &mut Input {
         if self.select_channel.is_shown {
-            // Invalidate before any edit, including bracketed paste and edit-then-undo.
+            // Even editing back to the same query invalidates an in-flight lookup.
             self.select_channel.lookup = RecipientLookup::Idle;
             &mut self.select_channel.input
         } else {
@@ -385,7 +385,7 @@ impl App {
         if id == self.user_id {
             self.ensure_own_channel_exists();
         } else if self.channel(channel_id).is_none() {
-            // Usernames and numbers can be reassigned. Never store a lookup as an identity label.
+            // Usernames and phone numbers can be reassigned.
             let name = self.name_by_id_cached(id);
             self.store_channel(Channel::direct(id, &name));
         }

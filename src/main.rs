@@ -55,13 +55,13 @@ struct Args {
     /// Relinks the device (helpful when device was unlinked)
     #[arg(long)]
     relink: bool,
-    /// Transfer history from the phone; Update or Replace existing messages
+    /// Update or replace local history from your phone
     #[arg(long, conflicts_with_all = ["rollback", "relink", "verbosity"])]
     link_history: bool,
-    /// Restore the previous local message dataset and exit (discard subsequent changes)
+    /// Restore previous history and discard later local changes
     #[arg(long, conflicts_with_all = ["relink", "verbosity", "sync_contacts"])]
     rollback: bool,
-    /// Refresh contacts from Signal storage now, even if recently requested
+    /// Force a contact refresh on startup
     #[arg(long)]
     sync_contacts: bool,
     /// Passphrase to use for encrypting the database
@@ -152,7 +152,7 @@ fn main() -> anyhow::Result<()> {
     if args.rollback {
         anyhow::ensure!(
             config.gurk_db_path().is_file(),
-            "rollback requires an existing gurk.sqlite in the data directory"
+            "no local message database to roll back"
         );
     } else {
         use std::os::unix::fs::DirBuilderExt;

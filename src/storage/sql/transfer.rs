@@ -18,22 +18,20 @@ pub enum HistoryAction {
 
 impl HistoryAction {
     pub fn choose() -> Result<Option<Self>> {
-        Ok(
-            match Select::new()
-                .with_prompt("How would you like to import your message history?")
-                .items([
-                    "Update — keep local history and review conflicts",
-                    "Replace — remove local history, including messages missing from the transfer",
-                    "Cancel",
-                ])
-                .default(0)
-                .interact_opt()?
-            {
-                Some(0) => Some(Self::Update),
-                Some(1) => Some(Self::Replace),
-                _ => None,
-            },
-        )
+        let choice = Select::new()
+            .with_prompt("How would you like to import your message history?")
+            .items([
+                "Update — keep local history and review conflicts",
+                "Replace — discard local-only messages",
+                "Cancel",
+            ])
+            .default(0)
+            .interact_opt()?;
+        Ok(match choice {
+            Some(0) => Some(Self::Update),
+            Some(1) => Some(Self::Replace),
+            _ => None,
+        })
     }
 }
 
@@ -55,15 +53,6 @@ async fn verify(db: &mut SqliteConnection) -> Result<()> {
 impl SqliteStorage {
     pub async fn close(self) {
         self.pool.close().await;
-    }
-
-    pub(crate) async fn is_empty_history(&self) -> Result<bool> {
-        Ok(query_scalar(
-            "SELECT NOT (EXISTS(SELECT 1 FROM channels) OR EXISTS(SELECT 1 FROM messages)
-                 OR EXISTS(SELECT 1 FROM names) OR EXISTS(SELECT 1 FROM metadata))",
-        )
-        .fetch_one(&self.pool)
-        .await?)
     }
 
     pub async fn apply_history(
@@ -111,22 +100,22 @@ impl SqliteStorage {
                 )
                 .execute(&mut *tx)
                 .await?;
-                "Replace all local history with the transferred history? Local-only messages will be lost."
+                "Replace all local history? Local-only messages will be lost."
             }
         };
         verify(&mut tx).await?;
         let resulting: i64 = query_scalar("SELECT count(*) FROM main.messages")
             .fetch_one(&mut *tx)
             .await?;
-        println!("Result: {resulting} message rows. Changes have not been committed.");
-        println!("Continuing replaces any previous recovery point. Your phone is not affected.");
+        println!("After import: {resulting} message rows.");
+        println!("This replaces any previous recovery point. Your phone is unaffected.");
         let confirmed = Confirm::new()
             .with_prompt(prompt)
             .default(false)
             .interact()?;
         if confirmed {
             tx.commit().await?;
-            println!("History saved. Use gurk --rollback to restore the previous local history.");
+            println!("History saved. To undo, run gurk --rollback.");
         } else {
             tx.rollback().await?;
             println!("Cancelled. Local history unchanged.");
@@ -145,7 +134,7 @@ impl SqliteStorage {
         verify(&mut tx).await?;
         println!("All subsequent local changes will be lost. Your phone is not affected.");
         if Confirm::new()
-            .with_prompt("Restore the exact previous history?")
+            .with_prompt("Restore the previous local history?")
             .default(false)
             .interact()?
         {

@@ -16,18 +16,19 @@ use presage::libsignal_service::{
     prelude::{AttachmentIdentifier, ServiceError},
     push_service::PushService,
 };
-use presage::manager::{Registered, TransferArchive};
+use presage::manager::TransferArchive;
 use presage::proto::AttachmentPointer;
-use presage_store_sqlite::SqliteStore;
 use protobuf::Message as _;
 use tokio::io::AsyncWriteExt;
 use uuid::Uuid;
 
+use crate::signal::Manager;
 use crate::storage::SqliteStorage;
 use mapping::{Mapper, Record};
 
-type Manager = presage::Manager<SqliteStore, Registered>;
-const MAX_ARCHIVE: u64 = 512 * 1024 * 1024;
+const MAX_ARCHIVE_MIB: u64 = 512;
+const MAX_ARCHIVE: u64 = MAX_ARCHIVE_MIB * 1024 * 1024;
+const MAX_RETRIES: u32 = 4;
 const MAX_FRAME: usize = 8 * 1024 * 1024;
 
 pub(crate) async fn receive(manager: &Manager, storage: &SqliteStorage) -> Result<bool> {
@@ -110,11 +111,11 @@ async fn download(manager: &Manager) -> Result<Option<tempfile::NamedTempFile>> 
             }
         }
     };
-    // The CDN only needs the archive location, never the linked device's credentials.
+    // The CDN must not receive the linked device's credentials.
     let mut cdn = PushService::new(
         manager.registration_data().signal_servers,
         None,
-        concat!("gurk/", env!("CARGO_PKG_VERSION")),
+        concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_PKG_VERSION")),
     );
     let mut buffer = vec![0; 64 * 1024];
     loop {
@@ -128,7 +129,7 @@ async fn download(manager: &Manager) -> Result<Option<tempfile::NamedTempFile>> 
         };
         ensure!(
             download.content_length.is_none_or(|n| n <= MAX_ARCHIVE),
-            "history archive exceeds 512 MiB"
+            "history archive exceeds {MAX_ARCHIVE_MIB} MiB"
         );
         let archive = tempfile::NamedTempFile::new()?;
         let mut file = tokio::fs::File::from_std(archive.reopen()?);
@@ -145,7 +146,10 @@ async fn download(manager: &Manager) -> Result<Option<tempfile::NamedTempFile>> 
                 }
                 Ok(n) => {
                     size += n as u64;
-                    ensure!(size <= MAX_ARCHIVE, "history archive exceeds 512 MiB");
+                    ensure!(
+                        size <= MAX_ARCHIVE,
+                        "history archive exceeds {MAX_ARCHIVE_MIB} MiB"
+                    );
                     file.write_all(&buffer[..n]).await?;
                 }
             }
@@ -155,8 +159,8 @@ async fn download(manager: &Manager) -> Result<Option<tempfile::NamedTempFile>> 
 
 async fn backoff(retries: &mut u32) -> Result<()> {
     ensure!(
-        *retries < 4,
-        "history transfer interrupted after four retries"
+        *retries < MAX_RETRIES,
+        "history transfer interrupted after {MAX_RETRIES} retries"
     );
     *retries += 1;
     tokio::time::sleep(Duration::from_secs(1 << *retries)).await;
@@ -235,7 +239,7 @@ async fn stage<R: AsyncRead + Unpin>(
     Ok((stats, reader.into_inner()))
 }
 
-/// Developer tool: materialize a public libsignal JSON fixture in a new scratch database.
+/// Import a libsignal JSON fixture into a new, unencrypted database.
 #[cfg(feature = "dev")]
 pub async fn inspect_fixture(output: &std::path::Path) -> Result<()> {
     use std::fs::File;

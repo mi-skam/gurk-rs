@@ -1,5 +1,3 @@
-//! A single recovery point in the caller's SQLCipher transaction.
-
 use anyhow::ensure;
 use sqlx::{SqliteConnection, query, query_scalar, raw_sql};
 
@@ -57,9 +55,7 @@ pub(super) async fn snapshot(db: &mut SqliteConnection) -> anyhow::Result<()> {
 
          CREATE TABLE recovery_schema AS
          SELECT name, sql FROM sqlite_schema WHERE type = 'table'
-           AND name IN ('channels', 'messages', 'names', 'metadata',
-                        'recovery_channels', 'recovery_messages',
-                        'recovery_names', 'recovery_metadata');",
+           AND (name IN ('channels', 'messages', 'names', 'metadata') OR name GLOB 'recovery_*');",
     )
     .execute(db)
     .await?;
@@ -71,13 +67,16 @@ pub(super) async fn restore(db: &mut SqliteConnection) -> anyhow::Result<()> {
         has_table(db, "recovery_schema").await?,
         "no history recovery point available"
     );
-    // Positional copies require unchanged column order on both sides, even
-    // when a migration leaves the number of columns unchanged.
+    // SELECT * requires the same column order, not just the same column count.
     let compatible: bool = query_scalar(
-        "SELECT COUNT(DISTINCT s.name) = 8 FROM sqlite_schema s
-         JOIN recovery_schema r ON r.name = s.name AND r.sql = s.sql
-         WHERE s.type = 'table' AND s.name IN ('channels', 'messages', 'names', 'metadata',
-             'recovery_channels', 'recovery_messages', 'recovery_names', 'recovery_metadata')",
+        "WITH live(name) AS (VALUES ('channels'), ('messages'), ('names'), ('metadata')),
+              required(name) AS (SELECT name FROM live UNION ALL SELECT 'recovery_' || name FROM live)
+         SELECT NOT EXISTS (
+             SELECT name FROM required
+             EXCEPT
+             SELECT s.name FROM sqlite_schema s JOIN recovery_schema r USING (name, sql)
+             WHERE s.type = 'table'
+         )",
     )
     .fetch_one(&mut *db)
     .await?;

@@ -25,7 +25,7 @@ pub(crate) struct SelectChannel {
     pub input: Input,
     pub state: ListState,
     items: Vec<ItemData>,
-    filtered_index: Vec<usize /* index into items */>,
+    filtered_index: Vec<usize>,
     filtered_input: Option<String>,
 }
 
@@ -61,14 +61,22 @@ impl SelectChannel {
     pub fn reset(&mut self, storage: &dyn Storage) {
         self.lookup = RecipientLookup::Idle;
         self.input.take();
-        self.items.clear();
-        self.filtered_index.clear();
-        self.state = ListState::default();
-        self.reload(storage);
+        self.load(storage);
     }
 
     pub fn reload(&mut self, storage: &dyn Storage) {
         let selected = self.selected_channel_id().copied();
+        self.load(storage);
+        if let Some(id) = selected {
+            let index = self
+                .filtered_index
+                .iter()
+                .position(|&i| self.items[i].channel_id == id);
+            self.state.select(index);
+        }
+    }
+
+    fn load(&mut self, storage: &dyn Storage) {
         let items = storage.channels().into_iter().map(|channel| ItemData {
             channel_id: channel.id,
             name: channel.name,
@@ -86,13 +94,6 @@ impl SelectChannel {
 
         self.filtered_input = None;
         self.filter_by_input();
-        if let Some(id) = selected {
-            let index = self
-                .filtered_index
-                .iter()
-                .position(|&i| self.items[i].channel_id == id);
-            self.state.select(index);
-        }
     }
 
     pub fn prev(&mut self) {

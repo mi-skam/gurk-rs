@@ -22,22 +22,25 @@ use super::encrypt::{encrypt_db, is_sqlite_encrypted_heuristics};
 use super::util::ResultExt as _;
 
 const METADATA_ID: i64 = 0;
+const EMPTY_HISTORY: &str = "SELECT NOT (
+    EXISTS(SELECT 1 FROM channels) OR EXISTS(SELECT 1 FROM messages)
+    OR EXISTS(SELECT 1 FROM names) OR EXISTS(SELECT 1 FROM metadata)
+)";
 
 pub struct SqliteStorage {
     pub(super) pool: SqlitePool,
 }
 
 impl SqliteStorage {
+    pub(crate) async fn is_empty_history(&self) -> sqlx::Result<bool> {
+        query_scalar(EMPTY_HISTORY).fetch_one(&self.pool).await
+    }
+
     pub(crate) async fn begin_history(&self) -> anyhow::Result<HistoryTransaction<'_>> {
         // Reserve the writer before checking freshness so another writer cannot race us.
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let occupied: bool = query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM channels) OR EXISTS(SELECT 1 FROM messages)
-                 OR EXISTS(SELECT 1 FROM names) OR EXISTS(SELECT 1 FROM metadata)",
-        )
-        .fetch_one(&mut *tx)
-        .await?;
-        anyhow::ensure!(!occupied, "history import requires empty storage");
+        let empty: bool = query_scalar(EMPTY_HISTORY).fetch_one(&mut *tx).await?;
+        anyhow::ensure!(empty, "history import requires empty storage");
         Ok(HistoryTransaction(Some(tx)))
     }
 
@@ -95,8 +98,7 @@ impl SqliteStorage {
     }
 }
 
-/// A fresh history import. Only a successful insert restores the transaction,
-/// so a failed or cancelled insert rolls back even if the caller ignores the error.
+// Taking the transaction before each insert makes errors and cancellation roll it back.
 pub(crate) struct HistoryTransaction<'a>(Option<Transaction<'a, Sqlite>>);
 
 impl<'a> HistoryTransaction<'a> {
