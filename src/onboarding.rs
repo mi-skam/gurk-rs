@@ -5,7 +5,7 @@ use crate::{
     passphrase::Passphrase,
 };
 
-pub fn run() -> anyhow::Result<(Config, Passphrase)> {
+pub fn run(data_dir: Option<&std::path::Path>) -> anyhow::Result<(Config, Passphrase)> {
     let theme = ColorfulTheme::default();
 
     println!("Welcome to {}!", theme.prompt_style.apply_to("gurk"));
@@ -86,7 +86,9 @@ pub fn run() -> anyhow::Result<(Config, Passphrase)> {
     );
     println!(
         "Messages and attachments will be saved to: {}",
-        theme.values_style.apply_to(config.data_dir.display())
+        theme
+            .values_style
+            .apply_to(data_dir.unwrap_or(&config.data_dir).display())
     );
 
     Ok((config, passphrase))
