@@ -9,7 +9,7 @@ use crate::data::{Channel, ChannelId, Message};
 
 pub use copy::sync_from_signal;
 pub use forgetful::ForgetfulStorage;
-pub(crate) use sql::HistoryTransaction;
+pub(crate) use sql::{Conflict, HistoryReview, HistoryTransaction, Resolution, Version};
 pub use sql::{HistoryAction, SqliteStorage};
 
 /// Storage of channels, messages, names and metadata.

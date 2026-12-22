@@ -24,6 +24,7 @@ use crate::{
     config::{Config, GURK_DB_NAME, SIGNAL_DB_NAME},
     passphrase::Passphrase,
     storage::{HistoryAction, SqliteStorage},
+    ui,
 };
 
 use self::r#impl::PresageManager;
@@ -72,12 +73,8 @@ pub async fn ensure_linked_device(
                     empty || mode != LinkMode::History,
                     "cannot verify the account for existing messages without a linked device"
                 );
-                let history = mode == LinkMode::History
-                    || (empty
-                        && dialoguer::Confirm::new()
-                            .with_prompt("Transfer message history from your phone?")
-                            .default(false)
-                            .interact()?);
+                let history =
+                    mode == LinkMode::History || (empty && ui::history::offer_transfer()?);
                 if history {
                     let manager = link(config, store, LinkKind::WithHistory).await?;
                     crate::history::receive(&manager, storage).await?;
@@ -147,7 +144,7 @@ async fn transfer(
     device.store().close().await?;
     incoming.close().await;
     if result? {
-        storage.apply_history(&path, passphrase, action).await?;
+        ui::history::apply_history(storage, &path, passphrase, action).await?;
     }
     Ok(())
 }

@@ -171,7 +171,7 @@ fn main() -> anyhow::Result<()> {
         .enable_all()
         .build()?;
     if args.rollback {
-        return runtime.block_on(SqliteStorage::rollback_history(
+        return runtime.block_on(ui::history::rollback_history(
             &config.gurk_db_path(),
             &passphrase,
         ));
