@@ -200,11 +200,49 @@ pub enum Event {
     AppEvent(gurk::event::Event),
 }
 
+fn transient_stream_error(error: &anyhow::Error) -> bool {
+    use presage::Error;
+    use presage::libsignal_service::prelude::ServiceError;
+    use presage_store_sqlite::SqliteStoreError;
+
+    let retry_status = |code: u16| matches!(code, 408 | 429 | 500..=599);
+    match error.downcast_ref::<Error<SqliteStoreError>>() {
+        Some(Error::Timeout(_) | Error::IoError(_) | Error::MessagePipeInterruptedError) => true,
+        Some(Error::ServiceError(service)) => match service {
+            ServiceError::Timeout { .. }
+            | ServiceError::IO(_)
+            | ServiceError::WsClosing { .. }
+            | ServiceError::RateLimitExceeded { .. } => true,
+            ServiceError::UnhandledResponseCode { status, .. } => retry_status(status.as_u16()),
+            ServiceError::Http(e) => match e.status() {
+                Some(status) => retry_status(status.as_u16()),
+                None => e.is_timeout() || e.is_connect() || e.is_body() || e.is_request(),
+            },
+            ServiceError::WsError(ws) => {
+                // Presage doesn't re-export reqwest-websocket 0.6. Its source
+                // distinguishes transport failures from rejected upgrades.
+                let Some(source) = std::error::Error::source(ws.as_ref()) else {
+                    return false;
+                };
+                let reason = source.to_string();
+                reason.starts_with("error sending request")
+                    || reason.starts_with("error upgrading connection")
+                    || reason
+                        .strip_prefix("unexpected status code: ")
+                        .and_then(|status| status.split_whitespace().next())
+                        .and_then(|code| code.parse().ok())
+                        .is_some_and(retry_status)
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
 async fn refresh_contacts(
     manager: &dyn SignalManager,
     next: &mut tokio::time::Instant,
-    events: &tokio::sync::mpsc::Sender<Event>,
-) {
+) -> DateTime<Utc> {
     use tokio::time::{Instant, sleep_until, timeout};
 
     loop {
@@ -215,13 +253,7 @@ async fn refresh_contacts(
         match timeout(Duration::from_secs(60), contacts.request_contacts()).await {
             Ok(Ok(())) => {
                 *next = Instant::now() + CONTACT_SYNC_INTERVAL;
-                if events
-                    .send(Event::ContactsSynced(Utc::now()))
-                    .await
-                    .is_err()
-                {
-                    return;
-                }
+                return Utc::now();
             }
             _ => warn!("failed to refresh contacts, scheduling retry"),
         }
@@ -283,6 +315,12 @@ async fn run(
             }
             let mut messages = match signal_manager.receive_messages().await {
                 Ok(messages) => messages,
+                Err(error) if transient_stream_error(&error) => {
+                    let after = backoff.get();
+                    warn!(?after, "failed to open Signal stream, retrying");
+                    tokio::time::sleep(after).await;
+                    continue;
+                }
                 Err(error) => {
                     let error = error.context(
                         "cannot receive Signal messages; if unlinked, restart with --relink",
@@ -292,12 +330,18 @@ async fn run(
                 }
             };
             info!("connected and listening for incoming messages");
-            {
-                let contacts = refresh_contacts(&*signal_manager, &mut next_request, &inner_tx);
+            'connected: loop {
+                let contacts = refresh_contacts(&*signal_manager, &mut next_request);
                 tokio::pin!(contacts);
                 loop {
                     let received = select! {
-                        _ = &mut contacts => return,
+                        at = &mut contacts => {
+                            // Once sync succeeds, a disconnect must not cancel a blocked send.
+                            if inner_tx.send(Event::ContactsSynced(at)).await.is_err() {
+                                return;
+                            }
+                            break;
+                        }
                         received = messages.next() => received,
                     };
                     match received {
@@ -311,7 +355,7 @@ async fn run(
                         Some(Received::DecryptionError(service_id)) => {
                             error!(?service_id, "Received decryption error");
                         }
-                        None => break,
+                        None => break 'connected,
                     }
                 }
             }
