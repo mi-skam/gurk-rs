@@ -1,4 +1,4 @@
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use dialoguer::Select;
 use futures::TryStreamExt;
 use sqlx::{SqliteConnection, query, query_as, query_scalar};
@@ -27,8 +27,7 @@ pub(super) async fn update(db: &mut SqliteConnection) -> Result<()> {
         resolve(db, &conflicts).await?;
     }
 
-    // Keep receipt and attachment state on existing rows. Empty vectors from a
-    // text-only transfer don't invalidate local formatting of an unchanged body.
+    // Text-only transfers omit attachments and formatting, even for unchanged messages.
     let changed = query(
         "INSERT INTO main.messages (channel_id, arrived_at, from_id, message, quote, receipt,
              body_ranges, attachments, reactions, edit, edited, deleted, link_previews)
@@ -59,9 +58,9 @@ pub(super) async fn update(db: &mut SqliteConnection) -> Result<()> {
     // Deleted originals must not expose older bodies via the edit history.
     query(
         "DELETE FROM main.messages WHERE edit IS NOT NULL AND (channel_id, edit) IN (
-        SELECT i.channel_id, i.arrived_at FROM temp.merge_plan p
-        JOIN incoming.messages i ON i.rowid=p.id WHERE p.take AND i.deleted AND i.edit IS NULL
-    )",
+             SELECT i.channel_id, i.arrived_at FROM temp.merge_plan p
+             JOIN incoming.messages i ON i.rowid = p.id WHERE p.take AND i.deleted AND i.edit IS NULL
+         )",
     )
     .execute(&mut *db)
     .await?;
@@ -71,7 +70,7 @@ pub(super) async fn update(db: &mut SqliteConnection) -> Result<()> {
 }
 
 async fn plan(db: &mut SqliteConnection) -> Result<Vec<i64>> {
-    // Keep only row references in temporary storage. A NULL decision means a duplicate.
+    // NULL take means an unchanged duplicate or an unresolved conflict.
     query(
         "CREATE TEMP TABLE merge_plan (
              id INTEGER PRIMARY KEY, original INTEGER, local INTEGER, quote INTEGER, take BOOLEAN
@@ -183,79 +182,106 @@ async fn resolve(db: &mut SqliteConnection, ids: &[i64]) -> Result<()> {
     Ok(())
 }
 
+const CHAT_PREVIEW: usize = 32;
+const BODY_PREVIEW: usize = 80;
+
+#[derive(sqlx::FromRow)]
+struct Version {
+    body: Option<String>,
+    deleted: bool,
+    edited: bool,
+    quote: Option<i64>,
+    reactions: Reactions,
+    files: bool,
+    ranges: bool,
+    previews: bool,
+}
+
+impl Version {
+    fn label(self, side: &str) -> String {
+        if self.deleted {
+            return format!("{side} [deleted]");
+        }
+        let body: String = self
+            .body
+            .as_deref()
+            .unwrap_or_default()
+            .escape_debug()
+            .take(BODY_PREVIEW)
+            .collect();
+        let mut label = format!("{side} \"{body}\"");
+        if self.edited {
+            label.push_str(" [edited]");
+        }
+        if let Some(time) = self.quote {
+            label.push_str(&format!(" [quotes {time}]"));
+        }
+        for (present, tag) in [
+            (self.files, " [attachments]"),
+            (self.ranges, " [formatting]"),
+            (self.previews, " [link preview]"),
+        ] {
+            if present {
+                label.push_str(tag);
+            }
+        }
+        if let Some(BlobData(reactions)) = self.reactions
+            && !reactions.is_empty()
+        {
+            let sample: String = reactions
+                .iter()
+                .take(5)
+                .flat_map(|(_, r)| r.escape_debug())
+                .take(24)
+                .collect();
+            label.push_str(&format!(" [reactions: {} {sample}]", reactions.len()));
+        }
+        label
+    }
+}
+
 async fn review(db: &mut SqliteConnection, id: i64, n: usize, total: usize) -> Result<bool> {
     let (chat, time, edit, rejected): (String, i64, Option<i64>, bool) = query_as(
-        "SELECT substr(c.name, 1, 32), i.arrived_at, i.edit, root.take IS false
+        "SELECT substr(c.name, 1, ?2), i.arrived_at, i.edit, root.take IS false
          FROM temp.merge_plan p JOIN incoming.messages i ON i.rowid = p.id
          JOIN main.channels c ON c.id = i.channel_id
-         LEFT JOIN temp.merge_plan root ON root.id = p.original WHERE p.id = ?",
+         LEFT JOIN temp.merge_plan root ON root.id = p.original WHERE p.id = ?1",
     )
     .bind(id)
+    .bind(CHAT_PREVIEW as i64)
     .fetch_one(&mut *db)
     .await?;
     if rejected {
         return Ok(false);
     }
-    let chat: String = chat.escape_debug().take(32).collect();
+    let chat: String = chat.escape_debug().take(CHAT_PREVIEW).collect();
     let kind = if edit.is_some() { "edit" } else { "message" };
-    let mut versions = query_as::<
-        _,
-        (
-            Option<String>,
-            bool,
-            bool,
-            Option<i64>,
-            Reactions,
-            bool,
-            bool,
-            bool,
-        ),
-    >(
-        "SELECT substr(m.message, 1, 80), m.deleted, m.edited, m.quote, m.reactions,
-                IFNULL(m.attachments, X'00') != X'00', IFNULL(m.body_ranges, X'00') != X'00',
-                IFNULL(m.link_previews, X'00') != X'00'
-         FROM temp.merge_plan p JOIN main.messages m ON m.rowid = p.local WHERE p.id = ?1
-         UNION ALL
-         SELECT substr(i.message, 1, 80), i.deleted, i.edited, p.quote, i.reactions,
-                IFNULL(i.attachments, X'00') != X'00', IFNULL(i.body_ranges, X'00') != X'00',
-                IFNULL(i.link_previews, X'00') != X'00'
-         FROM temp.merge_plan p JOIN incoming.messages i ON i.rowid = p.id WHERE p.id = ?1",
+    let mut versions = query_as::<_, Version>(
+        "WITH versions AS (
+             SELECT m.message, m.deleted, m.edited, m.quote, m.reactions, m.attachments,
+                    m.body_ranges, m.link_previews, 0 AS side
+             FROM temp.merge_plan p JOIN main.messages m ON m.rowid = p.local WHERE p.id = ?1
+             UNION ALL
+             SELECT i.message, i.deleted, i.edited, p.quote, i.reactions, i.attachments,
+                    i.body_ranges, i.link_previews, 1 AS side
+             FROM temp.merge_plan p JOIN incoming.messages i ON i.rowid = p.id WHERE p.id = ?1
+         )
+         SELECT substr(message, 1, ?2) AS body, deleted, edited, quote, reactions,
+                IFNULL(attachments, X'00') != X'00' AS files,
+                IFNULL(body_ranges, X'00') != X'00' AS ranges,
+                IFNULL(link_previews, X'00') != X'00' AS previews
+         FROM versions ORDER BY side",
     )
     .bind(id)
+    .bind(BODY_PREVIEW as i64)
     .fetch(db);
     let mut choices = Vec::new();
     for side in ["Local", "Incoming"] {
-        let Some((body, deleted, edited, quote, reactions, files, ranges, previews)) =
-            versions.try_next().await?
-        else {
-            bail!("Missing conflict version");
-        };
-        if deleted {
-            choices.push(format!("{side} [deleted]"));
-            continue;
-        }
-        let body: String = body
-            .as_deref()
-            .unwrap_or_default()
-            .escape_debug()
-            .take(80)
-            .collect();
-        let reactions = reactions.map(BlobData::into_inner).unwrap_or_default();
-        let sample: String = reactions
-            .iter()
-            .take(5)
-            .flat_map(|(_, r)| r.escape_debug())
-            .take(24)
-            .collect();
-        let files = if files { " [attachments]" } else { "" };
-        let ranges = if ranges { " [formatting]" } else { "" };
-        let previews = if previews { " [link preview]" } else { "" };
-        let edited = if edited { " [edited]" } else { "" };
-        let quote = quote.map(|t| format!(" [quotes {t}]")).unwrap_or_default();
-        choices.push(format!(
-            "{side} \"{body}\"{edited}{quote}{files}{ranges}{previews} ({} reactions {sample})",
-            reactions.len()
-        ));
+        let version = versions
+            .try_next()
+            .await?
+            .context("missing conflict version")?;
+        choices.push(version.label(side));
     }
     choices.push("Cancel update".into());
     match Select::new()
