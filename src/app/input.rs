@@ -24,8 +24,9 @@ use crate::util::{ATTACHMENT_REGEX, URL_REGEX};
 use super::{App, HandleReactionOptions, open_file, open_url, to_emoji};
 
 fn parse_phone(input: &str) -> Option<phonenumber::PhoneNumber> {
+    const E164_MAX: usize = 15;
     let digits = input.strip_prefix('+')?;
-    if !(1..=15).contains(&digits.len()) || !digits.bytes().all(|b| b.is_ascii_digit()) {
+    if !(1..=E164_MAX).contains(&digits.len()) || !digits.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
     let phone = phonenumber::parse(None, input).ok()?;
@@ -443,41 +444,30 @@ impl App {
         Some(())
     }
 
-    pub fn event_to_command<'r>(&'r self, event: &KeyEvent) -> Option<&'r Command> {
+    pub fn event_to_command(&self, event: &KeyEvent) -> Option<&Command> {
         let mut combiner = Combiner::default();
         let keys_pressed = combiner.transform(*event)?;
-        let modes = if self.is_help() {
-            vec![WindowMode::Anywhere, WindowMode::Help]
+        self.active_bindings()
+            .find_map(|bindings| bindings.get(&keys_pressed))
+            .or_else(|| self.is_help().then_some(&Command::NoOp))
+    }
+
+    pub(crate) fn active_bindings(&self) -> impl Iterator<Item = &crate::command::Keybinding> {
+        use WindowMode::*;
+        let modes: &[WindowMode] = if self.is_help() {
+            &[Anywhere, Help]
         } else if self.is_select_channel_shown() {
-            vec![WindowMode::Anywhere, WindowMode::ChannelModal]
+            &[Anywhere, ChannelModal]
         } else if self.is_multiline_input {
-            vec![
-                WindowMode::Anywhere,
-                WindowMode::Multiline,
-                WindowMode::Normal,
-            ]
+            &[Anywhere, Multiline, Normal]
         } else if self.input.is_empty() {
-            vec![
-                WindowMode::Anywhere,
-                WindowMode::MessageSelected,
-                WindowMode::Normal,
-            ]
+            &[Anywhere, MessageSelected, Normal]
         } else {
-            vec![WindowMode::Anywhere, WindowMode::Normal]
+            &[Anywhere, Normal]
         };
-        for mode in modes {
-            if let Some(kb) = self.mode_keybindings.get(&mode)
-                && let Some(cmd) = kb.get(&keys_pressed)
-            {
-                return Some(cmd);
-            }
-        }
-        if self.is_help() {
-            // Swallow event
-            Some(&Command::NoOp)
-        } else {
-            None
-        }
+        modes
+            .iter()
+            .filter_map(|mode| self.mode_keybindings.get(mode))
     }
 
     pub(super) fn extract_attachments<Tz: TimeZone>(

@@ -27,7 +27,6 @@ pub(crate) struct ChannelPosition {
 }
 
 impl Channel {
-    /// Preserve conversation state and meaningful names when importing a contact.
     pub(crate) fn synced_contact(
         contact: &presage::model::contacts::Contact,
         existing: Option<&Self>,
@@ -318,7 +317,6 @@ impl App {
         self.names_cache.replace(Some(cache));
     }
 
-    /// Merge saved contacts without replacing the selected channel or its message window.
     pub async fn refresh_contacts(&mut self) {
         for contact in self.signal_manager.contacts().await {
             let uuid = contact.uuid;
