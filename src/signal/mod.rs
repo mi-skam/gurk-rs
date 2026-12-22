@@ -57,33 +57,53 @@ pub async fn ensure_linked_device(
     storage: &SqliteStorage,
 ) -> anyhow::Result<Box<dyn SignalManager + Send>> {
     let store = open_store(&config.signal_db_path(), passphrase).await?;
-    let manager = if mode == LinkMode::Relink {
-        link(config, store, LinkKind::Plain).await?
-    } else {
-        match Manager::load_registered(store.clone()).await {
-            Ok(manager) => {
-                if mode == LinkMode::History {
-                    transfer(config, passphrase, storage, &manager).await?;
+    let current = match Manager::load_registered(store.clone()).await {
+        Ok(manager) => {
+            // On upgrade, only the existing registration can identify the old database.
+            storage
+                .bind_account(manager.registration_data().service_ids.aci)
+                .await?;
+            Some(manager)
+        }
+        Err(presage::Error::NotYetRegisteredError) => None,
+        Err(error) => return Err(error).context("cannot load Signal registration"),
+    };
+    let manager = match current {
+        Some(manager) if mode != LinkMode::Relink => {
+            if mode == LinkMode::History {
+                transfer(config, passphrase, storage, &manager).await?;
+            }
+            manager
+        }
+        _ => {
+            if let Some(owner) = storage.account().await? {
+                store.close().await?;
+                anyhow::ensure!(
+                    mode != LinkMode::History,
+                    "relink this account before importing history"
+                );
+                relink(config, passphrase, owner).await?
+            } else {
+                anyhow::ensure!(
+                    storage.is_empty_history().await?,
+                    "cannot verify the account for existing history; restore the original Signal registration or use a new --data-dir"
+                );
+                let history = mode == LinkMode::History
+                    || (mode == LinkMode::Normal && ui::history::offer_transfer()?);
+                let kind = if history {
+                    LinkKind::WithHistory
+                } else {
+                    LinkKind::Plain
+                };
+                let manager = link(config, store, kind).await?;
+                storage
+                    .bind_account(manager.registration_data().service_ids.aci)
+                    .await?;
+                if history {
+                    crate::history::receive(&manager, storage).await?;
                 }
                 manager
             }
-            Err(presage::Error::NotYetRegisteredError) => {
-                let empty = storage.is_empty_history().await?;
-                anyhow::ensure!(
-                    empty || mode != LinkMode::History,
-                    "cannot verify the account for existing messages without a linked device"
-                );
-                let history =
-                    mode == LinkMode::History || (empty && ui::history::offer_transfer()?);
-                if history {
-                    let manager = link(config, store, LinkKind::WithHistory).await?;
-                    crate::history::receive(&manager, storage).await?;
-                    manager
-                } else {
-                    link(config, store, LinkKind::Plain).await?
-                }
-            }
-            Err(error) => return Err(error).context("cannot load Signal registration"),
         }
     };
     Ok(Box::new(PresageManager::new(
@@ -103,6 +123,56 @@ async fn open_store(path: &Path, passphrase: &Passphrase) -> anyhow::Result<Sqli
     )
     .await
     .with_context(|| format!("failed to open signal storage at: {}", path.display()))
+}
+
+async fn relink(
+    config: &Config,
+    passphrase: &Passphrase,
+    owner: uuid::Uuid,
+) -> anyhow::Result<Manager> {
+    // Presage clears registration before it displays the QR code. Never link in the active store.
+    let temp = tempfile::tempdir_in(&config.data_dir)?;
+    let staged = temp.path().join(SIGNAL_DB_NAME);
+    let store = open_store(&staged, passphrase).await?;
+    let device = link(config, store, LinkKind::Plain).await?;
+    if device.registration_data().service_ids.aci != owner {
+        if !matches!(
+            tokio::time::timeout(Duration::from_secs(15), device.unlink_self()).await,
+            Ok(Ok(()))
+        ) {
+            eprintln!("Remove the new Gurk device from Linked Devices on the other phone.");
+        }
+        device.store().close().await?;
+        anyhow::bail!("different Signal account; kept the previous registration");
+    }
+    device.store().close().await?;
+    let verified = Manager::load_registered(open_store(&staged, passphrase).await?).await?;
+    verified.store().close().await?;
+    anyhow::ensure!(
+        verified.registration_data().service_ids.aci == owner,
+        "invalid staged registration"
+    );
+
+    // Both pools have closed under the data directory lock. Never pair a new database
+    // with an old WAL, or leave uncheckpointed pages behind in the staging directory.
+    let active = config.signal_db_path();
+    for path in [&active, &staged] {
+        anyhow::ensure!(
+            path.symlink_metadata()?.is_file(),
+            "expected a regular Signal database"
+        );
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let mut sidecar = path.as_os_str().to_owned();
+            sidecar.push(suffix);
+            anyhow::ensure!(
+                !Path::new(&sidecar).try_exists()?,
+                "Signal database still in use; cannot relink"
+            );
+        }
+    }
+    std::fs::rename(&staged, &active).context("cannot activate the new registration")?;
+    std::fs::File::open(&config.data_dir)?.sync_all()?;
+    Ok(Manager::load_registered(open_store(&active, passphrase).await?).await?)
 }
 
 async fn transfer(

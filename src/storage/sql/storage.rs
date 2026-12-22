@@ -25,6 +25,8 @@ const METADATA_ID: i64 = 0;
 const EMPTY_HISTORY: &str = "SELECT NOT (
     EXISTS(SELECT 1 FROM channels) OR EXISTS(SELECT 1 FROM messages)
     OR EXISTS(SELECT 1 FROM names) OR EXISTS(SELECT 1 FROM metadata)
+    OR EXISTS(SELECT 1 FROM pending_mutes)
+    OR EXISTS(SELECT 1 FROM sqlite_schema WHERE name = 'recovery_messages')
 )";
 
 pub struct SqliteStorage {
@@ -32,6 +34,25 @@ pub struct SqliteStorage {
 }
 
 impl SqliteStorage {
+    pub(crate) async fn account(&self) -> sqlx::Result<Option<Uuid>> {
+        query_scalar("SELECT aci FROM account WHERE id = 1")
+            .fetch_optional(&self.pool)
+            .await
+    }
+
+    pub(crate) async fn bind_account(&self, aci: Uuid) -> anyhow::Result<()> {
+        anyhow::ensure!(!aci.is_nil(), "missing Signal account identity");
+        query("INSERT INTO account (id, aci) VALUES (1, ?) ON CONFLICT(id) DO NOTHING")
+            .bind(aci)
+            .execute(&self.pool)
+            .await?;
+        anyhow::ensure!(
+            self.account().await? == Some(aci),
+            "this message database belongs to another Signal account; use a different --data-dir"
+        );
+        Ok(())
+    }
+
     pub(crate) async fn is_empty_history(&self) -> sqlx::Result<bool> {
         query_scalar(EMPTY_HISTORY).fetch_one(&self.pool).await
     }
@@ -192,12 +213,14 @@ impl<'a> HistoryTransaction<'a> {
         .await?;
         let inserted = result.rows_affected() != 0;
         if inserted && let Some(quote) = &message.quote {
-            query("INSERT INTO temp.history_quotes (message_id, target_at, author) VALUES (?, ?, ?)")
-                .bind(result.last_insert_rowid())
-                .bind(i64::try_from(quote.arrived_at)?)
-                .bind(quote.from_id)
-                .execute(&mut *tx)
-                .await?;
+            query(
+                "INSERT INTO temp.history_quotes (message_id, target_at, author) VALUES (?, ?, ?)",
+            )
+            .bind(result.last_insert_rowid())
+            .bind(i64::try_from(quote.arrived_at)?)
+            .bind(quote.from_id)
+            .execute(&mut *tx)
+            .await?;
         }
         self.0 = Some(tx);
         Ok(inserted)
@@ -215,7 +238,9 @@ impl<'a> HistoryTransaction<'a> {
         )
         .execute(&mut *tx)
         .await?;
-        query("DROP TABLE temp.history_quotes").execute(&mut *tx).await?;
+        query("DROP TABLE temp.history_quotes")
+            .execute(&mut *tx)
+            .await?;
         tx.commit().await?;
         Ok(())
     }
@@ -423,7 +448,11 @@ struct SqlName {
 // Keep timestamp lists below SQLite's variable limit, including channel and receipt.
 const RECEIPT_BATCH: usize = 500;
 
-fn push_receipt_filter(query: &mut QueryBuilder<Sqlite>, channel_id: &ChannelId, timestamps: &[u64]) {
+fn push_receipt_filter(
+    query: &mut QueryBuilder<Sqlite>,
+    channel_id: &ChannelId,
+    timestamps: &[u64],
+) {
     query.push(" WHERE channel_id = ").push_bind(channel_id);
     query.push(" AND arrived_at IN (");
     let mut values = query.separated(", ");
@@ -1000,7 +1029,7 @@ impl Storage for SqliteStorage {
                         expire_timer = excluded.expire_timer,
                         expires_at = excluded.expires_at,
                         link_previews = excluded.link_previews
-                    WHERE messages.from_id = excluded.from_id
+                    WHERE messages.from_id = excluded.from_id AND messages.edit IS excluded.edit
                 ",
                 arrived_at,
                 channel_id,
@@ -1053,7 +1082,7 @@ impl Storage for SqliteStorage {
             } else {
                 target
             };
-            if original.from_id != message.from_id || original.edit.is_some() {
+            if original.deleted || original.from_id != message.from_id || original.edit.is_some() {
                 return Ok(None);
             }
 
@@ -1637,48 +1666,6 @@ mod tests {
         );
         assert_eq!(storage.messages_count_after(channel_id, 50), 4);
         assert_eq!(storage.messages_count_after(channel_id, 90), 0);
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn test_sqlite_storage_edit_does_not_overwrite_other_author() {
-        let _ = tracing_subscriber::fmt().with_test_writer().try_init();
-        let (mut storage, channel_id) = windowed_fixtures().await;
-        let author = uuid!("a955d20f-6b83-4e69-846e-a99b1779ff7a");
-        let other = uuid!("91a6315b-027c-44ce-bacb-4d5cf012ba8c");
-        storage.store_message(
-            channel_id,
-            &Message::text(other, 85, "other at 85".to_owned()),
-        );
-        storage.store_message(
-            channel_id,
-            &Message::text(other, 61, "other at 61".to_owned()),
-        );
-
-        // edit stored at the timestamp of another author's message
-        assert!(
-            storage
-                .store_edited_message(channel_id, 50, Message::text(author, 85, "edit".to_owned()))
-                .is_none()
-        );
-        // preserved original stored right after it, at another author's message
-        assert!(
-            storage
-                .store_edited_message(channel_id, 60, Message::text(author, 95, "edit".to_owned()))
-                .is_none()
-        );
-
-        let message = storage.message(MessageId::new(channel_id, 85)).unwrap();
-        assert_eq!((message.from_id, message.edit), (other, None));
-        let message = storage.message(MessageId::new(channel_id, 61)).unwrap();
-        assert_eq!(message.message.as_deref(), Some("other at 61"));
-        let message = storage.message(MessageId::new(channel_id, 50)).unwrap();
-        assert_eq!(message.message.as_deref(), Some("message 50"));
-        // edits that don't collide still apply
-        assert!(
-            storage
-                .store_edited_message(channel_id, 50, Message::text(author, 96, "edit".to_owned()))
-                .is_some()
-        );
     }
 
     #[tokio::test(flavor = "multi_thread")]

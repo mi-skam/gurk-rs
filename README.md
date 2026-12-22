@@ -93,6 +93,11 @@ isn't discoverable, try the username instead.
 Gurk refreshes contacts daily while connected and on storage updates from
 another device. Run `gurk --sync-contacts` to refresh on startup.
 
+`gurk --relink` checks the new link against the account associated with your
+local history. On upgrade, Gurk uses the existing registration to identify that
+account. If old history has neither a binding nor a registration, restore the
+original registration or use a fresh `--data-dir`.
+
 ## Message history (experimental)
 
 When linking for the first time, choose whether to transfer history. To
@@ -108,7 +113,8 @@ To import later, quit Gurk and run `gurk --link-history`:
   Gurk skips timed messages and conflicting senders
   at the same timestamp. Local deletion markers are preserved.
 - **Replace** overwrites local history with supported records from your phone.
-  Local-only messages and attachment references are lost. Downloaded files remain.
+  Local mute settings survive, even for chats that return later. Local-only messages and
+  attachment references are lost. Downloaded files remain.
 
 This needs a free device slot. Gurk checks that the temporary link belongs to
 your account and tries to unlink it before confirmation. If interrupted,

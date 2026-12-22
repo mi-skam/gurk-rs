@@ -90,6 +90,11 @@ impl App {
         if let Some(old_channel) = self.channels.items.iter_mut().find(|c| c.id == channel.id) {
             *old_channel = channel;
         } else {
+            // Storage can restore a local mute for a chat omitted by Replace.
+            let mut channel = channel;
+            if let Some(saved) = self.storage.channel(channel.id) {
+                channel.muted = saved.muted;
+            }
             self.channels.items.push(channel);
         }
     }

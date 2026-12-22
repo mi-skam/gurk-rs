@@ -94,7 +94,10 @@ impl SqliteStorage {
             HistoryAction::Replace => {
                 raw_sql(
                     "DELETE FROM main.messages; DELETE FROM main.channels; DELETE FROM main.names;
+                    INSERT INTO main.pending_mutes SELECT id FROM main.recovery_channels WHERE muted;
                     INSERT INTO main.channels SELECT * FROM incoming.channels;
+                    UPDATE main.channels AS c SET muted = previous.muted
+                    FROM main.recovery_channels previous WHERE c.id = previous.id;
                     INSERT INTO main.names SELECT * FROM incoming.names;
                     INSERT INTO main.messages SELECT * FROM incoming.messages;",
                 )

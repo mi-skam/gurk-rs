@@ -2318,6 +2318,8 @@ dependencies = [
  "ratatui",
  "ratatui-image",
  "regex",
+ "reqwest",
+ "reqwest-websocket",
  "scopeguard",
  "security-framework",
  "serde",

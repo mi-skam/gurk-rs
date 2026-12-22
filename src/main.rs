@@ -206,6 +206,10 @@ fn transient_stream_error(error: &anyhow::Error) -> bool {
     use presage_store_sqlite::SqliteStoreError;
 
     let retry_status = |code: u16| matches!(code, 408 | 429 | 500..=599);
+    let retry_http = |e: &reqwest::Error| match e.status() {
+        Some(status) => retry_status(status.as_u16()),
+        None => e.is_timeout() || e.is_connect() || e.is_body() || e.is_request(),
+    };
     match error.downcast_ref::<Error<SqliteStoreError>>() {
         Some(Error::Timeout(_) | Error::IoError(_) | Error::MessagePipeInterruptedError) => true,
         Some(Error::ServiceError(service)) => match service {
@@ -214,25 +218,15 @@ fn transient_stream_error(error: &anyhow::Error) -> bool {
             | ServiceError::WsClosing { .. }
             | ServiceError::RateLimitExceeded { .. } => true,
             ServiceError::UnhandledResponseCode { status, .. } => retry_status(status.as_u16()),
-            ServiceError::Http(e) => match e.status() {
-                Some(status) => retry_status(status.as_u16()),
-                None => e.is_timeout() || e.is_connect() || e.is_body() || e.is_request(),
+            ServiceError::Http(e) => retry_http(e),
+            ServiceError::WsError(ws) => match ws.as_ref() {
+                reqwest_websocket::Error::Reqwest(e) => retry_http(e),
+                reqwest_websocket::Error::Handshake(
+                    reqwest_websocket::HandshakeError::UnexpectedStatusCode(status),
+                ) => retry_status(status.as_u16()),
+                reqwest_websocket::Error::Tungstenite(_) => true,
+                _ => false,
             },
-            ServiceError::WsError(ws) => {
-                // Presage doesn't re-export reqwest-websocket 0.6. Its source
-                // distinguishes transport failures from rejected upgrades.
-                let Some(source) = std::error::Error::source(ws.as_ref()) else {
-                    return false;
-                };
-                let reason = source.to_string();
-                reason.starts_with("error sending request")
-                    || reason.starts_with("error upgrading connection")
-                    || reason
-                        .strip_prefix("unexpected status code: ")
-                        .and_then(|status| status.split_whitespace().next())
-                        .and_then(|code| code.parse().ok())
-                        .is_some_and(retry_status)
-            }
             _ => false,
         },
         _ => false,

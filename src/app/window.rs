@@ -193,7 +193,10 @@ impl MessageWindow {
     }
 
     pub(crate) fn advance_receipt(&mut self, arrived_at: u64, receipt: Receipt) {
-        if let Ok(pos) = self.items.binary_search_by_key(&arrived_at, |m| m.arrived_at) {
+        if let Ok(pos) = self
+            .items
+            .binary_search_by_key(&arrived_at, |m| m.arrived_at)
+        {
             let message = &mut self.items[pos];
             message.receipt = message.receipt.max(receipt);
         }

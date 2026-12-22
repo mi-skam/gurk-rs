@@ -878,7 +878,10 @@ impl App {
 
         // A receipt batch belongs to the first matching channel, even on a replay.
         for channel_id in sender_channels {
-            let updated = match self.storage.advance_receipts(channel_id, &timestamps, receipt) {
+            let updated = match self
+                .storage
+                .advance_receipts(channel_id, &timestamps, receipt)
+            {
                 Ok(None) => continue,
                 Ok(Some(updated)) => updated,
                 Err(error) => {
@@ -1059,7 +1062,8 @@ impl App {
             }
 
             // find the last read message in this channel
-            let Some(last_read_at) = self.storage.latest_read_timestamp(channel.id, &read_at) else {
+            let Some(last_read_at) = self.storage.latest_read_timestamp(channel.id, &read_at)
+            else {
                 continue;
             };
 

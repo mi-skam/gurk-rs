@@ -16,7 +16,9 @@ pub(super) async fn snapshot(db: &mut SqliteConnection) -> anyhow::Result<()> {
          DROP TABLE IF EXISTS recovery_channels;
          DROP TABLE IF EXISTS recovery_names;
          DROP TABLE IF EXISTS recovery_metadata;
+         DROP TABLE IF EXISTS recovery_pending_mutes;
 
+         CREATE TABLE recovery_pending_mutes AS SELECT * FROM pending_mutes;
          CREATE TABLE recovery_channels AS SELECT * FROM channels;
          CREATE TABLE recovery_names AS SELECT * FROM names;
          CREATE TABLE recovery_metadata AS SELECT * FROM metadata;",
@@ -83,6 +85,15 @@ pub(super) async fn restore(db: &mut SqliteConnection) -> anyhow::Result<()> {
     .await?;
     ensure!(compatible, "incompatible history recovery schema");
 
+    // A recovery point can predate the pending-mutes migration.
+    if has_table(db, "pending_mutes").await? {
+        query("DELETE FROM pending_mutes").execute(&mut *db).await?;
+        if has_table(db, "recovery_pending_mutes").await? {
+            query("INSERT INTO pending_mutes SELECT id FROM recovery_pending_mutes")
+                .execute(&mut *db)
+                .await?;
+        }
+    }
     raw_sql(
         "DELETE FROM messages;
          DELETE FROM channels;

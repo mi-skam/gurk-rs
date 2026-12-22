@@ -105,7 +105,7 @@ impl HistoryReview for TerminalReview {
         let choices = [
             label(&local, "Local", start),
             label(&incoming, "Incoming", start),
-            "Show both full texts".into(),
+            "Show both full texts (visible in scrollback)".into(),
             "Cancel update".into(),
         ];
         loop {
