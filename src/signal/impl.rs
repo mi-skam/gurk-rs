@@ -164,6 +164,9 @@ impl SignalManager for PresageManager {
     }
 
     fn send_receipt(&self, sender_uuid: Uuid, timestamps: Vec<u64>, receipt: Receipt) {
+        if receipt == Receipt::Read && !self.manager.settings().read_receipts {
+            return;
+        }
         let now_timestamp = utc_now_timestamp_msec();
         let data_message = ReceiptMessage {
             r#type: Some(receipt.to_i32()),
@@ -523,7 +526,7 @@ impl SignalManager for PresageManager {
     }
 
     async fn request_contacts(&mut self) -> anyhow::Result<()> {
-        self.manager.request_contacts().await?;
+        self.manager.sync_from_storage_service().await?;
         Ok(())
     }
 

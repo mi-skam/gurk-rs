@@ -96,10 +96,15 @@ country code, using digits only after `+` (for example `+12025550123`). Press
 send a message. “No discoverable match” can reflect the recipient’s privacy
 settings; ask for their Signal username instead.
 
-Gurk requests contacts from your primary device once a day while connected.
-Run `gurk --sync-contacts` to request them on startup without relinking.
-A sync adds named contacts, not historical messages. Only contacts shared
-by the primary device can appear this way.
+Gurk refreshes contacts from Signal’s storage service daily while connected
+and when another device announces a storage update. `gurk --sync-contacts`
+forces a refresh on startup without relinking. Contact refresh does not
+import message history. Presage also syncs account settings and groups.
+
+This build pins [Presage #447](https://github.com/whisperfish/presage/pull/447)
+by commit. Presage migrates its local `signal.sqlite` on first open. Older
+versions may not reopen a migrated profile; use a fresh directory to try it
+without upgrading an existing profile.
 
 ## Link a separate device with history (experimental)
 
@@ -111,6 +116,7 @@ Do not unlink your original device. Normal `gurk` still uses the original
 profile; reopen the new one with `gurk --data-dir "$HOME/gurk-history"`.
 The two profiles share configuration, not messages or sessions.
 
+Presage syncs account data before Gurk starts waiting for the archive.
 This is a one-time import during linking, not a way to backfill an existing
 profile. Do not combine with `--relink` or verbose logging. If the phone skips
 transfer, the device can still link without history. A transfer failure may
