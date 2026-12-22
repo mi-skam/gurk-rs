@@ -114,7 +114,7 @@ async fn plan(db: &mut SqliteConnection) -> Result<(Vec<i64>, u64)> {
     let eligible = query(
         "WITH eligible AS NOT MATERIALIZED (
              SELECT i.rowid AS id, i.channel_id, i.arrived_at, i.from_id, i.edit, i.deleted,
-                    i.quote, m.rowid AS local, m.quote AS local_quote
+                    i.quote, m.rowid AS local
              FROM incoming.messages i LEFT JOIN main.messages m USING (channel_id, arrived_at)
              WHERE i.expires_at IS NULL AND IFNULL(i.expire_timer, 0) = 0
                AND (m.from_id = i.from_id AND m.edit IS i.edit AND NOT m.deleted
@@ -130,10 +130,10 @@ async fn plan(db: &mut SqliteConnection) -> Result<(Vec<i64>, u64)> {
                  WHERE r.channel_id = i.channel_id AND r.arrived_at = i.edit
                    AND r.edit IS NULL AND NOT r.deleted AND r.from_id = i.from_id) AS original,
                 i.local,
-                CASE WHEN NOT i.deleted AND (i.quote = i.local_quote OR EXISTS (
+                CASE WHEN NOT i.deleted AND EXISTS (
                     SELECT 1 FROM eligible q WHERE q.channel_id = i.channel_id
                         AND q.arrived_at = i.quote AND q.edit IS NULL AND NOT q.deleted
-                )) THEN i.quote END,
+                ) THEN i.quote END,
                 CASE WHEN i.local IS NULL THEN true END
          FROM eligible i
          WHERE i.edit IS NULL OR original IS NOT NULL",

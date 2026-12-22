@@ -41,6 +41,13 @@ impl SqliteStorage {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let empty: bool = query_scalar(EMPTY_HISTORY).fetch_one(&mut *tx).await?;
         anyhow::ensure!(empty, "history import requires empty storage");
+        query(
+            "CREATE TEMP TABLE history_quotes (
+                message_id INTEGER PRIMARY KEY, target_at INTEGER NOT NULL, author BLOB NOT NULL
+             )",
+        )
+        .execute(&mut *tx)
+        .await?;
         Ok(HistoryTransaction(Some(tx)))
     }
 
@@ -159,20 +166,18 @@ impl<'a> HistoryTransaction<'a> {
         message: &Message,
     ) -> anyhow::Result<bool> {
         let mut tx = self.take()?;
-        let quote = message.quote.as_ref().map(|q| q.arrived_at);
         // Use BlobData's postcard format, but propagate serialization errors instead of NULL.
         let result = query(
-            "INSERT INTO messages (channel_id, arrived_at, from_id, message, quote, receipt,
+            "INSERT INTO messages (channel_id, arrived_at, from_id, message, receipt,
                                    body_ranges, attachments, reactions, edit, edited, deleted,
                                    expire_timer, expires_at, link_previews)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
              ON CONFLICT(channel_id, arrived_at) DO NOTHING",
         )
         .bind(&channel_id)
         .bind(i64::try_from(message.arrived_at)?)
         .bind(message.from_id)
         .bind(message.message.as_deref())
-        .bind(quote.map(i64::try_from).transpose()?)
         .bind(postcard::to_allocvec(&message.receipt)?)
         .bind(postcard::to_allocvec(&message.body_ranges)?)
         .bind(postcard::to_allocvec(&message.attachments)?)
@@ -185,12 +190,33 @@ impl<'a> HistoryTransaction<'a> {
         .bind(postcard::to_allocvec(&message.link_previews)?)
         .execute(&mut *tx)
         .await?;
+        let inserted = result.rows_affected() != 0;
+        if inserted && let Some(quote) = &message.quote {
+            query("INSERT INTO temp.history_quotes (message_id, target_at, author) VALUES (?, ?, ?)")
+                .bind(result.last_insert_rowid())
+                .bind(i64::try_from(quote.arrived_at)?)
+                .bind(quote.from_id)
+                .execute(&mut *tx)
+                .await?;
+        }
         self.0 = Some(tx);
-        Ok(result.rows_affected() != 0)
+        Ok(inserted)
     }
 
     pub(crate) async fn commit(mut self) -> anyhow::Result<()> {
-        self.take()?.commit().await?;
+        let mut tx = self.take()?;
+        // Resolve forward references against the rows that survived timestamp collisions.
+        query(
+            "UPDATE messages AS reply SET quote = q.target_at
+             FROM temp.history_quotes q JOIN messages target
+               ON target.arrived_at = q.target_at AND target.from_id = q.author
+             WHERE reply.rowid = q.message_id AND reply.channel_id = target.channel_id
+               AND target.edit IS NULL AND NOT target.deleted",
+        )
+        .execute(&mut *tx)
+        .await?;
+        query("DROP TABLE temp.history_quotes").execute(&mut *tx).await?;
+        tx.commit().await?;
         Ok(())
     }
 }
