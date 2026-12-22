@@ -114,7 +114,7 @@ async fn plan(db: &mut SqliteConnection) -> Result<(Vec<i64>, u64)> {
     let eligible = query(
         "WITH eligible AS NOT MATERIALIZED (
              SELECT i.rowid AS id, i.channel_id, i.arrived_at, i.from_id, i.edit, i.deleted,
-                    i.quote, m.rowid AS local, m.quote AS local_quote
+                    i.quote, m.rowid AS local
              FROM incoming.messages i LEFT JOIN main.messages m USING (channel_id, arrived_at)
              WHERE i.expires_at IS NULL AND IFNULL(i.expire_timer, 0) = 0
                AND (m.from_id = i.from_id AND m.edit IS i.edit AND NOT m.deleted
@@ -130,10 +130,10 @@ async fn plan(db: &mut SqliteConnection) -> Result<(Vec<i64>, u64)> {
                  WHERE r.channel_id = i.channel_id AND r.arrived_at = i.edit
                    AND r.edit IS NULL AND NOT r.deleted AND r.from_id = i.from_id) AS original,
                 i.local,
-                CASE WHEN NOT i.deleted AND (i.quote = i.local_quote OR EXISTS (
+                CASE WHEN NOT i.deleted AND EXISTS (
                     SELECT 1 FROM eligible q WHERE q.channel_id = i.channel_id
                         AND q.arrived_at = i.quote AND q.edit IS NULL AND NOT q.deleted
-                )) THEN i.quote END,
+                ) THEN i.quote END,
                 CASE WHEN i.local IS NULL THEN true END
          FROM eligible i
          WHERE i.edit IS NULL OR original IS NOT NULL",
@@ -202,7 +202,6 @@ pub(crate) struct Version {
 
 impl Version {
     pub const CHAT_LIMIT: usize = 32;
-    pub const BODY_LIMIT: usize = 80;
 
     pub fn reactions(&self) -> &[(Uuid, String)] {
         self.reactions
@@ -235,14 +234,13 @@ async fn preview(db: &mut SqliteConnection, id: i64) -> Result<Option<Conflict>>
                     i.body_ranges, i.link_previews, 1 AS side
              FROM temp.merge_plan p JOIN incoming.messages i ON i.rowid = p.id WHERE p.id = ?1
          )
-         SELECT substr(message, 1, ?2) AS body, deleted, edited, quote, reactions,
+         SELECT CASE WHEN NOT deleted THEN message END AS body, deleted, edited, quote, reactions,
                 IFNULL(attachments, X'00') != X'00' AS files,
                 IFNULL(body_ranges, X'00') != X'00' AS ranges,
                 IFNULL(link_previews, X'00') != X'00' AS previews
          FROM versions ORDER BY side",
     )
     .bind(id)
-    .bind(Version::BODY_LIMIT as i64)
     .fetch(db);
     Ok(Some(Conflict {
         chat,

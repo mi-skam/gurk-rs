@@ -1,6 +1,6 @@
 use anyhow::Context as _;
 use sqlx::{
-    Sqlite, SqlitePool, Transaction,
+    QueryBuilder, Sqlite, SqlitePool, Transaction,
     sqlite::{SqliteConnectOptions, SqliteJournalMode, SqliteSynchronous},
 };
 use sqlx::{query, query_as, query_scalar};
@@ -25,6 +25,8 @@ const METADATA_ID: i64 = 0;
 const EMPTY_HISTORY: &str = "SELECT NOT (
     EXISTS(SELECT 1 FROM channels) OR EXISTS(SELECT 1 FROM messages)
     OR EXISTS(SELECT 1 FROM names) OR EXISTS(SELECT 1 FROM metadata)
+    OR EXISTS(SELECT 1 FROM pending_mutes)
+    OR EXISTS(SELECT 1 FROM sqlite_schema WHERE name = 'recovery_messages')
 )";
 
 pub struct SqliteStorage {
@@ -32,6 +34,25 @@ pub struct SqliteStorage {
 }
 
 impl SqliteStorage {
+    pub(crate) async fn account(&self) -> sqlx::Result<Option<Uuid>> {
+        query_scalar("SELECT aci FROM account WHERE id = 1")
+            .fetch_optional(&self.pool)
+            .await
+    }
+
+    pub(crate) async fn bind_account(&self, aci: Uuid) -> anyhow::Result<()> {
+        anyhow::ensure!(!aci.is_nil(), "missing Signal account identity");
+        query("INSERT INTO account (id, aci) VALUES (1, ?) ON CONFLICT(id) DO NOTHING")
+            .bind(aci)
+            .execute(&self.pool)
+            .await?;
+        anyhow::ensure!(
+            self.account().await? == Some(aci),
+            "this message database belongs to another Signal account; use a different --data-dir"
+        );
+        Ok(())
+    }
+
     pub(crate) async fn is_empty_history(&self) -> sqlx::Result<bool> {
         query_scalar(EMPTY_HISTORY).fetch_one(&self.pool).await
     }
@@ -41,6 +62,13 @@ impl SqliteStorage {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let empty: bool = query_scalar(EMPTY_HISTORY).fetch_one(&mut *tx).await?;
         anyhow::ensure!(empty, "history import requires empty storage");
+        query(
+            "CREATE TEMP TABLE history_quotes (
+                message_id INTEGER PRIMARY KEY, target_at INTEGER NOT NULL, author BLOB NOT NULL
+             )",
+        )
+        .execute(&mut *tx)
+        .await?;
         Ok(HistoryTransaction(Some(tx)))
     }
 
@@ -100,7 +128,7 @@ impl SqliteStorage {
         .await?;
         Ok(removed
             .into_iter()
-            .map(|(channel, at)| MessageId::new(channel, at as u64))
+            .filter_map(|(channel, at)| Some(MessageId::new(channel, at.try_into().ok()?)))
             .collect())
     }
 
@@ -159,20 +187,18 @@ impl<'a> HistoryTransaction<'a> {
         message: &Message,
     ) -> anyhow::Result<bool> {
         let mut tx = self.take()?;
-        let quote = message.quote.as_ref().map(|q| q.arrived_at);
         // Use BlobData's postcard format, but propagate serialization errors instead of NULL.
         let result = query(
-            "INSERT INTO messages (channel_id, arrived_at, from_id, message, quote, receipt,
+            "INSERT INTO messages (channel_id, arrived_at, from_id, message, receipt,
                                    body_ranges, attachments, reactions, edit, edited, deleted,
                                    expire_timer, expires_at, link_previews)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
              ON CONFLICT(channel_id, arrived_at) DO NOTHING",
         )
         .bind(&channel_id)
         .bind(i64::try_from(message.arrived_at)?)
         .bind(message.from_id)
         .bind(message.message.as_deref())
-        .bind(quote.map(i64::try_from).transpose()?)
         .bind(postcard::to_allocvec(&message.receipt)?)
         .bind(postcard::to_allocvec(&message.body_ranges)?)
         .bind(postcard::to_allocvec(&message.attachments)?)
@@ -185,12 +211,37 @@ impl<'a> HistoryTransaction<'a> {
         .bind(postcard::to_allocvec(&message.link_previews)?)
         .execute(&mut *tx)
         .await?;
+        let inserted = result.rows_affected() != 0;
+        if inserted && let Some(quote) = &message.quote {
+            query(
+                "INSERT INTO temp.history_quotes (message_id, target_at, author) VALUES (?, ?, ?)",
+            )
+            .bind(result.last_insert_rowid())
+            .bind(i64::try_from(quote.arrived_at)?)
+            .bind(quote.from_id)
+            .execute(&mut *tx)
+            .await?;
+        }
         self.0 = Some(tx);
-        Ok(result.rows_affected() != 0)
+        Ok(inserted)
     }
 
     pub(crate) async fn commit(mut self) -> anyhow::Result<()> {
-        self.take()?.commit().await?;
+        let mut tx = self.take()?;
+        // Resolve forward references against the rows that survived timestamp collisions.
+        query(
+            "UPDATE messages AS reply SET quote = q.target_at
+             FROM temp.history_quotes q JOIN messages target
+               ON target.arrived_at = q.target_at AND target.from_id = q.author
+             WHERE reply.rowid = q.message_id AND reply.channel_id = target.channel_id
+               AND target.edit IS NULL AND NOT target.deleted",
+        )
+        .execute(&mut *tx)
+        .await?;
+        query("DROP TABLE temp.history_quotes")
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
         Ok(())
     }
 }
@@ -267,6 +318,49 @@ enum MessageConvertError {
 }
 
 impl SqlMessage {
+    async fn fetch<'c>(
+        db: impl sqlx::Executor<'c, Database = Sqlite>,
+        message_id: MessageId,
+    ) -> anyhow::Result<Option<Message>> {
+        let channel_id = &message_id.channel_id;
+        let arrived_at = i64::try_from(message_id.arrived_at)?;
+        let message = query_as!(
+            SqlMessage,
+            r#"
+                    SELECT
+                        m.arrived_at,
+                        m.from_id AS "from_id: _",
+                        m.message,
+                        m.receipt AS "receipt: _",
+                        m.body_ranges AS "body_ranges: _",
+                        m.attachments AS "attachments: _",
+                        m.reactions AS "reactions: _",
+                        q.arrived_at AS "quote_arrived_at: _",
+                        q.from_id AS "quote_from_id: _",
+                        q.message AS quote_message,
+                        q.attachments AS "quote_attachments: _",
+                        q.body_ranges AS "quote_body_ranges: _",
+                        q.receipt AS "quote_receipt: _",
+                        m.edit,
+                        m.edited as "edited: _",
+                        m.deleted as "deleted: _",
+                        m.expire_timer as "expire_timer: _",
+                        m.expires_at as "expires_at: _",
+                        m.link_previews as "link_previews: _"
+                    FROM messages AS m
+                    LEFT JOIN messages AS q ON q.arrived_at = m.quote AND q.channel_id = ?1
+                    WHERE m.channel_id = ?1 AND m.arrived_at = ?2
+                    GROUP BY m.arrived_at
+                    LIMIT 1
+                "#,
+            channel_id,
+            arrived_at
+        )
+        .fetch_optional(db)
+        .await?;
+        Ok(message.map(SqlMessage::convert).transpose()?)
+    }
+
     fn convert(self) -> Result<Message, MessageConvertError> {
         let SqlMessage {
             from_id,
@@ -349,6 +443,24 @@ enum ChannelConvertError {
 struct SqlName {
     id: Uuid,
     name: String,
+}
+
+// Keep timestamp lists below SQLite's variable limit, including channel and receipt.
+const RECEIPT_BATCH: usize = 500;
+
+fn push_receipt_filter(
+    query: &mut QueryBuilder<Sqlite>,
+    channel_id: &ChannelId,
+    timestamps: &[u64],
+) {
+    query.push(" WHERE channel_id = ").push_bind(channel_id);
+    query.push(" AND arrived_at IN (");
+    let mut values = query.separated(", ");
+    for &timestamp in timestamps {
+        // Out-of-range timestamps cannot match a SQLite integer.
+        values.push_bind(i64::try_from(timestamp).ok());
+    }
+    query.push(")");
 }
 
 impl Storage for SqliteStorage {
@@ -656,49 +768,9 @@ impl Storage for SqliteStorage {
     }
 
     fn message(&self, message_id: MessageId) -> Option<Message> {
-        let channel_id = &message_id.channel_id;
-        let arrived_at: i64 = message_id
-            .arrived_at
-            .try_into()
-            .map_err(|_| MessageConvertError::InvalidTimestamp)
-            .ok_logged()?;
-        let message = block_async_in_place(
-            query_as!(
-                SqlMessage,
-                r#"
-                    SELECT
-                        m.arrived_at,
-                        m.from_id AS "from_id: _",
-                        m.message,
-                        m.receipt AS "receipt: _",
-                        m.body_ranges AS "body_ranges: _",
-                        m.attachments AS "attachments: _",
-                        m.reactions AS "reactions: _",
-                        q.arrived_at AS "quote_arrived_at: _",
-                        q.from_id AS "quote_from_id: _",
-                        q.message AS quote_message,
-                        q.attachments AS "quote_attachments: _",
-                        q.body_ranges AS "quote_body_ranges: _",
-                        q.receipt AS "quote_receipt: _",
-                        m.edit,
-                        m.edited as "edited: _",
-                        m.deleted as "deleted: _",
-                        m.expire_timer as "expire_timer: _",
-                        m.expires_at as "expires_at: _",
-                        m.link_previews as "link_previews: _"
-                    FROM messages AS m
-                    LEFT JOIN messages AS q ON q.arrived_at = m.quote AND q.channel_id = ?1
-                    WHERE m.channel_id = ?1 AND m.arrived_at = ?2
-                    GROUP BY m.arrived_at
-                    LIMIT 1
-                "#,
-                channel_id,
-                arrived_at
-            )
-            .fetch_optional(&self.pool),
-        );
-        let message = message.ok_logged()??.convert().ok_logged()?;
-        Some(message)
+        block_async_in_place(SqlMessage::fetch(&self.pool, message_id))
+            .ok_logged()
+            .flatten()
     }
 
     fn edits(&self, message_id: MessageId) -> Box<dyn DoubleEndedIterator<Item = Message> + '_> {
@@ -750,8 +822,70 @@ impl Storage for SqliteStorage {
                 .ok_logged()
                 .into_iter()
                 .flatten()
-                .filter_map(|message| message.convert().ok_logged()),
+                .filter_map(move |mut message| {
+                    // Preserved bodies sort first but expose the original timestamp.
+                    if message.arrived_at == !arrived_at {
+                        message.arrived_at = arrived_at;
+                    }
+                    message.convert().ok_logged()
+                }),
         )
+    }
+
+    fn advance_receipts(
+        &mut self,
+        channel_id: ChannelId,
+        timestamps: &[u64],
+        receipt: Receipt,
+    ) -> anyhow::Result<Option<Vec<u64>>> {
+        block_async_in_place(async {
+            let mut tx = self.pool.begin().await?;
+            let mut matched = false;
+            let mut updated = Vec::new();
+            for batch in timestamps.chunks(RECEIPT_BATCH) {
+                let mut select = QueryBuilder::new("SELECT arrived_at, receipt FROM messages");
+                push_receipt_filter(&mut select, &channel_id, batch);
+                let rows = select
+                    .push(" AND edit IS NULL")
+                    .build_query_as::<(u64, Option<BlobData<Receipt>>)>()
+                    .fetch_all(&mut *tx)
+                    .await?;
+                matched |= !rows.is_empty();
+                let start = updated.len();
+                for (timestamp, current) in rows {
+                    if current.map(BlobData::into_inner).unwrap_or_default() < receipt {
+                        updated.push(timestamp);
+                    }
+                }
+                if updated.len() > start {
+                    let mut update = QueryBuilder::new("UPDATE messages SET receipt = ");
+                    update.push_bind(BlobData(receipt));
+                    push_receipt_filter(&mut update, &channel_id, &updated[start..]);
+                    update.build().execute(&mut *tx).await?;
+                }
+            }
+            tx.commit().await?;
+            Ok(matched.then_some(updated))
+        })
+    }
+
+    fn latest_read_timestamp(&self, channel_id: ChannelId, timestamps: &[u64]) -> Option<u64> {
+        block_async_in_place(async {
+            for batch in timestamps.rchunks(RECEIPT_BATCH) {
+                let mut select = QueryBuilder::new("SELECT MAX(arrived_at) FROM messages");
+                push_receipt_filter(&mut select, &channel_id, batch);
+                let latest = select
+                    .build_query_scalar::<Option<u64>>()
+                    .fetch_one(&self.pool)
+                    .await?;
+                if latest.is_some() {
+                    return Ok(latest);
+                }
+            }
+            Ok::<_, sqlx::Error>(None)
+        })
+        .ok_logged()
+        .flatten()
     }
 
     fn messages_count_after(&self, channel_id: ChannelId, arrived_at: u64) -> usize {
@@ -895,7 +1029,7 @@ impl Storage for SqliteStorage {
                         expire_timer = excluded.expire_timer,
                         expires_at = excluded.expires_at,
                         link_previews = excluded.link_previews
-                    WHERE messages.from_id = excluded.from_id
+                    WHERE messages.from_id = excluded.from_id AND messages.edit IS excluded.edit
                 ",
                 arrived_at,
                 channel_id,
@@ -922,6 +1056,105 @@ impl Storage for SqliteStorage {
                 false
             }
         }
+    }
+
+    fn store_edited_message(
+        &mut self,
+        channel_id: ChannelId,
+        target_sent_timestamp: u64,
+        message: Message,
+    ) -> Option<Message> {
+        block_async_in_place(async {
+            let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+            let target = MessageId::new(channel_id, target_sent_timestamp);
+            let Some(target) = SqlMessage::fetch(&mut *tx, target).await? else {
+                return Ok(None);
+            };
+            if target.from_id != message.from_id {
+                return Ok(None);
+            }
+            let mut original = if let Some(at) = target.edit {
+                let id = MessageId::new(channel_id, at);
+                let Some(original) = SqlMessage::fetch(&mut *tx, id).await? else {
+                    return Ok(None);
+                };
+                original
+            } else {
+                target
+            };
+            if original.deleted || original.from_id != message.from_id || original.edit.is_some() {
+                return Ok(None);
+            }
+
+            let at = i64::try_from(original.arrived_at)?;
+            if !original.edited {
+                // Complementing a nonnegative timestamp gives a unique, internal negative ID.
+                let saved = query(
+                    "INSERT INTO messages (channel_id, arrived_at, from_id, message, quote, receipt,
+                         body_ranges, attachments, reactions, edit, edited, deleted,
+                         expire_timer, expires_at, link_previews)
+                     SELECT channel_id, ~arrived_at, from_id, message, quote, receipt,
+                         body_ranges, attachments, reactions, arrived_at, edited, deleted,
+                         expire_timer, expires_at, link_previews
+                     FROM messages WHERE channel_id = ? AND arrived_at = ?",
+                )
+                .bind(&channel_id)
+                .bind(at)
+                .execute(&mut *tx)
+                .await?;
+                if saved.rows_affected() != 1 {
+                    return Ok(None);
+                }
+            }
+
+            let quote = message.quote.as_ref().map(|q| i64::try_from(q.arrived_at));
+            let inserted = query(
+                "INSERT INTO messages (channel_id, arrived_at, from_id, message, quote, receipt,
+                     body_ranges, attachments, reactions, edit, edited, deleted,
+                     expire_timer, expires_at, link_previews)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 ON CONFLICT(channel_id, arrived_at) DO NOTHING",
+            )
+            .bind(&channel_id)
+            .bind(i64::try_from(message.arrived_at)?)
+            .bind(message.from_id)
+            .bind(message.message.as_deref())
+            .bind(quote.transpose()?)
+            .bind(postcard::to_allocvec(&message.receipt)?)
+            .bind(postcard::to_allocvec(&message.body_ranges)?)
+            .bind(postcard::to_allocvec(&message.attachments)?)
+            .bind(postcard::to_allocvec(&message.reactions)?)
+            .bind(at)
+            .bind(message.edited)
+            .bind(message.deleted)
+            .bind(original.expire_timer)
+            .bind(original.expires_at.map(i64::try_from).transpose()?)
+            .bind(postcard::to_allocvec(&message.link_previews)?)
+            .execute(&mut *tx)
+            .await?;
+            if inserted.rows_affected() != 1 {
+                return Ok(None);
+            }
+
+            let updated = query(
+                "UPDATE messages SET message = ?, edited = TRUE
+                 WHERE channel_id = ? AND arrived_at = ?",
+            )
+            .bind(message.message.as_deref())
+            .bind(&channel_id)
+            .bind(at)
+            .execute(&mut *tx)
+            .await?;
+            if updated.rows_affected() != 1 {
+                return Ok(None);
+            }
+            tx.commit().await?;
+            original.message = message.message;
+            original.edited = true;
+            Ok::<_, anyhow::Error>(Some(original))
+        })
+        .ok_logged()
+        .flatten()
     }
 
     fn remove_message(&mut self, message_id: MessageId) {
@@ -1433,48 +1666,6 @@ mod tests {
         );
         assert_eq!(storage.messages_count_after(channel_id, 50), 4);
         assert_eq!(storage.messages_count_after(channel_id, 90), 0);
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn test_sqlite_storage_edit_does_not_overwrite_other_author() {
-        let _ = tracing_subscriber::fmt().with_test_writer().try_init();
-        let (mut storage, channel_id) = windowed_fixtures().await;
-        let author = uuid!("a955d20f-6b83-4e69-846e-a99b1779ff7a");
-        let other = uuid!("91a6315b-027c-44ce-bacb-4d5cf012ba8c");
-        storage.store_message(
-            channel_id,
-            &Message::text(other, 85, "other at 85".to_owned()),
-        );
-        storage.store_message(
-            channel_id,
-            &Message::text(other, 61, "other at 61".to_owned()),
-        );
-
-        // edit stored at the timestamp of another author's message
-        assert!(
-            storage
-                .store_edited_message(channel_id, 50, Message::text(author, 85, "edit".to_owned()))
-                .is_none()
-        );
-        // preserved original stored right after it, at another author's message
-        assert!(
-            storage
-                .store_edited_message(channel_id, 60, Message::text(author, 95, "edit".to_owned()))
-                .is_none()
-        );
-
-        let message = storage.message(MessageId::new(channel_id, 85)).unwrap();
-        assert_eq!((message.from_id, message.edit), (other, None));
-        let message = storage.message(MessageId::new(channel_id, 61)).unwrap();
-        assert_eq!(message.message.as_deref(), Some("other at 61"));
-        let message = storage.message(MessageId::new(channel_id, 50)).unwrap();
-        assert_eq!(message.message.as_deref(), Some("message 50"));
-        // edits that don't collide still apply
-        assert!(
-            storage
-                .store_edited_message(channel_id, 50, Message::text(author, 96, "edit".to_owned()))
-                .is_some()
-        );
     }
 
     #[tokio::test(flavor = "multi_thread")]

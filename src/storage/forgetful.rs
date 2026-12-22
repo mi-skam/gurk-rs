@@ -1,6 +1,7 @@
 use uuid::Uuid;
 
 use crate::data::{Channel, ChannelId, Message};
+use crate::receipt::Receipt;
 
 use super::{MessageId, Metadata, Storage};
 
@@ -45,6 +46,19 @@ impl Storage for ForgetfulStorage {
         Box::new(std::iter::empty())
     }
 
+    fn advance_receipts(
+        &mut self,
+        _channel_id: ChannelId,
+        _timestamps: &[u64],
+        _receipt: Receipt,
+    ) -> anyhow::Result<Option<Vec<u64>>> {
+        Ok(None)
+    }
+
+    fn latest_read_timestamp(&self, _channel_id: ChannelId, _timestamps: &[u64]) -> Option<u64> {
+        None
+    }
+
     fn messages_count_after(&self, _channel_id: ChannelId, _arrived_at: u64) -> usize {
         0
     }
@@ -63,6 +77,15 @@ impl Storage for ForgetfulStorage {
 
     fn store_message(&mut self, _channel_id: ChannelId, _message: &Message) -> bool {
         true
+    }
+
+    fn store_edited_message(
+        &mut self,
+        _channel_id: ChannelId,
+        _target_sent_timestamp: u64,
+        _message: Message,
+    ) -> Option<Message> {
+        None
     }
 
     fn remove_message(&mut self, _message_id: MessageId) {}
