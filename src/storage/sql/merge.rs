@@ -7,6 +7,24 @@ use uuid::Uuid;
 use super::encoding::BlobData;
 
 pub(super) async fn update(db: &mut SqliteConnection, review: &impl HistoryReview) -> Result<()> {
+    // Neither side carries a reliable version for the chat timer.
+    let timers = query_as::<_, (crate::data::ChannelId, String, Option<u32>, Option<u32>)>(
+        "SELECT m.id, m.name, nullif(m.expire_timer, 0), nullif(i.expire_timer, 0)
+         FROM main.channels m JOIN incoming.channels i USING (id)
+         WHERE nullif(m.expire_timer, 0) IS NOT nullif(i.expire_timer, 0)
+         ORDER BY m.name, m.id",
+    )
+    .fetch_all(&mut *db)
+    .await?;
+    for (id, name, local, incoming) in timers {
+        if review.use_incoming_timer(&name, local, incoming)? {
+            query("UPDATE main.channels SET expire_timer = ? WHERE id = ?")
+                .bind(incoming)
+                .bind(&id)
+                .execute(&mut *db)
+                .await?;
+        }
+    }
     let chats = query(
         "INSERT INTO main.channels SELECT * FROM incoming.channels WHERE true
          ON CONFLICT(id) DO NOTHING",

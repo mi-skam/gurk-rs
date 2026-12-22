@@ -23,6 +23,12 @@ pub(crate) enum Resolution {
 
 pub(crate) trait HistoryReview {
     fn summary(&self, local: i64, incoming: i64, only: i64);
+    fn use_incoming_timer(
+        &self,
+        chat: &str,
+        local: Option<u32>,
+        incoming: Option<u32>,
+    ) -> Result<bool>;
     fn conflicts(&self, count: usize, skipped: u64) -> Result<Resolution>;
     fn review(&self, n: usize, total: usize, conflict: merge::Conflict) -> Result<bool>;
     fn updated(&self, chats: u64, names: u64, messages: u64);
@@ -102,6 +108,7 @@ impl SqliteStorage {
             .await?;
         let confirmed = review.confirm(action, resulting)?;
         if confirmed {
+            Self::purge_expired(&mut tx, crate::util::utc_now_timestamp_msec() as i64).await?;
             tx.commit().await?;
         } else {
             tx.rollback().await?;
@@ -124,6 +131,7 @@ impl SqliteStorage {
         verify(&mut tx).await?;
         let confirmed = confirm()?;
         if confirmed {
+            Self::purge_expired(&mut tx, crate::util::utc_now_timestamp_msec() as i64).await?;
             tx.commit().await?;
         } else {
             tx.rollback().await?;

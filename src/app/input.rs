@@ -220,9 +220,6 @@ impl App {
             .context("channel disappeared during channel select popup")?;
         self.select_channel.close();
         let old = self.selected_channel_id();
-        if old != Some(channel_id) {
-            self.reset_editing();
-        }
         self.channels.state.select(Some(idx));
         self.swap_channel_draft(old, Some(channel_id));
         self.on_channel_changed();
@@ -382,10 +379,10 @@ impl App {
     }
 
     /// Returns `true` if editing was reset, otherwise `false`
-    fn reset_editing(&mut self) -> bool {
+    pub(super) fn reset_editing(&mut self) -> bool {
         let is_reset = self.editing.take().is_some();
         if is_reset {
-            self.take_input();
+            self.input.take();
         }
         is_reset
     }

@@ -390,9 +390,8 @@ async fn run(
         }
     });
 
-    let mut expire_tick_counter: u64 = 0;
-
     loop {
+        app.expire_messages();
         // render
         let left_frame_budget = FRAME_BUDGET.checked_sub(last_render_at.elapsed());
         if let Some(budget) = left_frame_budget {
@@ -439,12 +438,7 @@ async fn run(
             Some(Event::Tick) => {
                 app.step_receipts();
                 app.expire_typing_indicators();
-                expire_tick_counter += 1;
-                if expire_tick_counter >= 5 {
-                    expire_tick_counter = 0;
-                    app.activate_expire_timers();
-                    app.expire_messages();
-                }
+                app.activate_expire_timers();
             }
             Some(Event::Click(event)) => match event.kind {
                 MouseEventKind::Down(MouseButton::Left) => {

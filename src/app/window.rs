@@ -192,6 +192,16 @@ impl MessageWindow {
     }
 
     pub(crate) fn remove(&mut self, arrived_at: u64) {
+        // A reply may be visible even when the quoted message is outside the window.
+        for message in &mut self.items {
+            if message
+                .quote
+                .as_ref()
+                .is_some_and(|quote| quote.arrived_at == arrived_at)
+            {
+                message.quote = None;
+            }
+        }
         let Ok(pos) = self
             .items
             .binary_search_by_key(&arrived_at, |m| m.arrived_at)

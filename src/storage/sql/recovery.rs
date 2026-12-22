@@ -1,7 +1,7 @@
 use anyhow::ensure;
 use sqlx::{SqliteConnection, query, query_scalar, raw_sql};
 
-async fn has_table(db: &mut SqliteConnection, name: &'static str) -> sqlx::Result<bool> {
+pub(super) async fn has_table(db: &mut SqliteConnection, name: &'static str) -> sqlx::Result<bool> {
     query_scalar("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?)")
         .bind(name)
         .fetch_one(db)
@@ -29,10 +29,11 @@ pub(super) async fn snapshot(db: &mut SqliteConnection) -> anyhow::Result<()> {
         "CREATE TABLE recovery_messages AS
          SELECT m.* FROM messages m
          WHERE (m.expires_at IS NULL OR m.expires_at > ?1)
-           AND (m.edit IS NULL OR NOT EXISTS (
+           AND (m.edit IS NULL OR EXISTS (
                SELECT 1 FROM messages original
                WHERE original.channel_id = m.channel_id AND original.arrived_at = m.edit
-                 AND original.expires_at <= ?1
+                 AND original.edit IS NULL AND original.from_id = m.from_id
+                 AND (original.expires_at IS NULL OR original.expires_at > ?1)
            ))",
     )
     .bind(i64::try_from(crate::util::utc_now_timestamp_msec())?)
@@ -95,6 +96,16 @@ pub(super) async fn restore(db: &mut SqliteConnection) -> anyhow::Result<()> {
     .await?;
 
     purge_expired(db, i64::try_from(crate::util::utc_now_timestamp_msec())?).await?;
+    // Older versions could snapshot an edit after the original had expired.
+    query(
+        "DELETE FROM recovery_messages AS revision WHERE edit IS NOT NULL AND NOT EXISTS (
+             SELECT 1 FROM recovery_messages root WHERE root.channel_id = revision.channel_id
+               AND root.arrived_at = revision.edit AND root.edit IS NULL
+               AND root.from_id = revision.from_id
+         )",
+    )
+    .execute(&mut *db)
+    .await?;
     query("INSERT INTO messages SELECT * FROM recovery_messages")
         .execute(db)
         .await?;

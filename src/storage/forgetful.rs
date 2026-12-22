@@ -49,6 +49,10 @@ impl Storage for ForgetfulStorage {
         0
     }
 
+    fn pending_timers(&self, _channel_id: ChannelId) -> Vec<(u64, u32)> {
+        Vec::new()
+    }
+
     fn remove_expired(&self, _now_ms: u64) -> Vec<MessageId> {
         Vec::new()
     }
