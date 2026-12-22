@@ -19,7 +19,7 @@ use crossterm::{
     execute,
     terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
 };
-use gurk::signal::{LinkMode, LocalPool};
+use gurk::signal::{LinkMode, LocalPool, SignalManager};
 use gurk::{app::App, config::Config};
 use gurk::{backoff::Backoff, passphrase::Passphrase};
 use gurk::{
@@ -200,6 +200,34 @@ pub enum Event {
     AppEvent(gurk::event::Event),
 }
 
+async fn refresh_contacts(
+    manager: &dyn SignalManager,
+    next: &mut tokio::time::Instant,
+    events: &tokio::sync::mpsc::Sender<Event>,
+) {
+    use tokio::time::{Instant, sleep_until, timeout};
+
+    loop {
+        sleep_until(*next).await;
+        // A disconnect cancels this future, but the retry deadline survives it.
+        *next = Instant::now() + CONTACT_SYNC_RETRY;
+        let mut contacts = manager.clone_boxed();
+        match timeout(Duration::from_secs(60), contacts.request_contacts()).await {
+            Ok(Ok(())) => {
+                *next = Instant::now() + CONTACT_SYNC_INTERVAL;
+                if events
+                    .send(Event::ContactsSynced(Utc::now()))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            _ => warn!("failed to refresh contacts, scheduling retry"),
+        }
+    }
+}
+
 async fn run(
     config: Config,
     passphrase: Passphrase,
@@ -249,73 +277,44 @@ async fn run(
         let mut next_request =
             tokio::time::Instant::now() + CONTACT_SYNC_INTERVAL.saturating_sub(elapsed);
         loop {
-            let mut messages = if !is_online().await {
-                tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+            if !is_online().await {
+                tokio::time::sleep(Duration::from_secs(10)).await;
                 continue;
-            } else {
-                match signal_manager.receive_messages().await {
-                    Ok(messages) => {
-                        info!("connected and listening for incoming messages");
-                        messages
-                    }
-                    Err(e) => {
-                        let e = e.context(
-                            "failed to initialize the stream of Signal messages.\n\
-                            Maybe the device was unlinked? Please try to restart with \
-                            '--relink` flag.",
-                        );
-                        inner_tx
-                            .send(Event::Quit(Some(e)))
-                            .await
-                            .expect("logic error: events channel closed");
-                        return;
-                    }
-                }
-            };
-
-            // Keep polling the same receive stream while the request is in flight.
-            let mut request = None;
-            loop {
-                let event = select! {
-                    _ = tokio::time::sleep_until(next_request), if request.is_none() => {
-                        // Retain the cooldown even if the connection drops mid-request.
-                        next_request = tokio::time::Instant::now() + CONTACT_SYNC_RETRY;
-                        let mut manager = signal_manager.clone_boxed();
-                        request = Some(Box::pin(async move {
-                            tokio::time::timeout(Duration::from_secs(60), manager.request_contacts())
-                                .await?
-                        }));
-                        continue;
-                    }
-                    result = async { request.as_mut().unwrap().await }, if request.is_some() => {
-                        request = None;
-                        if result.is_err() {
-                            warn!("failed to refresh contacts, scheduling retry");
-                            continue;
-                        }
-                        next_request = tokio::time::Instant::now() + CONTACT_SYNC_INTERVAL;
-                        Event::ContactsSynced(Utc::now())
-                    }
-                    received = messages.next() => {
-                        let Some(received) = received else { break };
-                        match received {
-                            Received::Content(content) => {
-                                backoff.reset();
-                                Event::Message(content)
-                            }
-                            Received::QueueEmpty => continue,
-                            Received::DecryptionError(service_id) => {
-                                error!(?service_id, "Received decryption error");
-                                continue;
-                            }
-                        }
-                    }
-                };
-                if inner_tx.send(event).await.is_err() {
+            }
+            let mut messages = match signal_manager.receive_messages().await {
+                Ok(messages) => messages,
+                Err(error) => {
+                    let error = error.context(
+                        "cannot receive Signal messages; if unlinked, restart with --relink",
+                    );
+                    let _ = inner_tx.send(Event::Quit(Some(error))).await;
                     return;
                 }
+            };
+            info!("connected and listening for incoming messages");
+            {
+                let contacts = refresh_contacts(&*signal_manager, &mut next_request, &inner_tx);
+                tokio::pin!(contacts);
+                loop {
+                    let received = select! {
+                        _ = &mut contacts => return,
+                        received = messages.next() => received,
+                    };
+                    match received {
+                        Some(Received::Content(content)) => {
+                            backoff.reset();
+                            if inner_tx.send(Event::Message(content)).await.is_err() {
+                                return;
+                            }
+                        }
+                        Some(Received::QueueEmpty) => (),
+                        Some(Received::DecryptionError(service_id)) => {
+                            error!(?service_id, "Received decryption error");
+                        }
+                        None => break,
+                    }
+                }
             }
-
             let after = backoff.get();
             error!(?after, "messages channel disconnected. trying to reconnect");
             tokio::time::sleep(after).await;
